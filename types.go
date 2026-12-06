@@ -18,18 +18,22 @@ import (
 
 // Config types
 
+// SDKVersion is the Go SDK version reported to the harness in ClientInfo.
+const SDKVersion = "0.2.0"
+
 const (
-	DefaultModel                = "gemini-3.5-flash"
-	DefaultImageGenerationModel = "gemini-3.1-flash-image-preview"
+	DefaultModel                = "gemini-4-hydrogen"
+	DefaultImageGenerationModel = "gemini-3.1-flash-lite-image"
 )
 
 type ThinkingLevel string
 
 const (
-	ThinkingLevelMinimal ThinkingLevel = "minimal"
-	ThinkingLevelLow     ThinkingLevel = "low"
-	ThinkingLevelMedium  ThinkingLevel = "medium"
-	ThinkingLevelHigh    ThinkingLevel = "high"
+	ThinkingLevelMinimal   ThinkingLevel = "minimal"
+	ThinkingLevelLow       ThinkingLevel = "low"
+	ThinkingLevelMedium    ThinkingLevel = "medium"
+	ThinkingLevelHigh      ThinkingLevel = "high"
+	ThinkingLevelExtraHigh ThinkingLevel = "xhigh"
 )
 
 type GenerationConfig struct {

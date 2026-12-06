@@ -22,3 +22,6 @@ examples/hello_world/hello_world
 # OS
 .DS_Store
 Thumbs.db
+
+# Upstream Python SDK clone
+/antigravity-sdk-python/

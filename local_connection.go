@@ -15,7 +15,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/qtopie/antigravity-sdk-go/proto"
@@ -84,9 +87,15 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		return nil, fmt.Errorf("failed to start localharness: %w", err)
 	}
 
-	inputConfig := &proto.InputConfig{
-		StorageDirectory: s.saveDir,
-	}
+	inputConfig := proto.InputConfig_builder{
+		StorageDirectory: googleproto.String(s.saveDir),
+		ClientInfo: proto.ClientInfo_builder{
+			Language:        googleproto.String("go"),
+			Version:         googleproto.String(SDKVersion),
+			LanguageVersion: googleproto.String(runtime.Version()),
+			Os:              googleproto.String(runtime.GOOS),
+		}.Build(),
+	}.Build()
 	data, _ := googleproto.Marshal(inputConfig)
 
 	binary.Write(stdin, binary.LittleEndian, uint32(len(data)))
@@ -106,52 +115,85 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		return nil, fmt.Errorf("failed to parse output config: %w", err)
 	}
 
-	wsURL := fmt.Sprintf("ws://localhost:%d/", outputConfig.Port)
 	header := http.Header{}
-	header.Add("x-goog-api-key", outputConfig.ApiKey)
+	header.Add("x-goog-api-key", outputConfig.GetApiKey())
 
 	dialer := &websocket.Dialer{
 		NetDial: func(network, addr string) (net.Conn, error) {
 			return net.Dial(network, addr)
 		},
-		Proxy: http.ProxyFromEnvironment,
+		// The harness is always local; never route it through a proxy.
 	}
-	ws, _, err := dialer.DialContext(ctx, wsURL, header)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to websocket: %w", err)
-	}
-
-	harnessConfig := &proto.HarnessConfig{
-		GeminiConfig: &proto.GeminiConfig{
-			ApiKey:    os.Getenv("GEMINI_API_KEY"),
-			ModelName: "gemini-3.5-flash",
-		},
-	}
-
-	if s.systemInstructions != nil {
-		if si, ok := s.systemInstructions.(string); ok && si != "" {
-			harnessConfig.SystemInstructions = &proto.SystemInstructions{
-				Custom: &proto.CustomSystemInstructions{
-					Part: []*proto.CustomSystemInstructions_Part{{Text: si}},
-				},
+	var ws *websocket.Conn
+	var dialErr error
+	for attempt := 0; attempt < 8 && ws == nil; attempt++ {
+		for _, host := range []string{"localhost", "127.0.0.1"} {
+			wsURL := fmt.Sprintf("ws://%s:%d/", host, outputConfig.GetPort())
+			ws, _, dialErr = dialer.DialContext(ctx, wsURL, header)
+			if dialErr == nil {
+				break
 			}
+			ws = nil
+		}
+		if ws == nil {
+			time.Sleep(100 * time.Millisecond << attempt)
 		}
 	}
-
-	initEvent := &proto.InitializeConversationEvent{
-		Config: harnessConfig,
+	if ws == nil {
+		_ = cmd.Process.Kill()
+		return nil, fmt.Errorf("failed to connect to websocket: %w", dialErr)
 	}
+
+	hc := proto.HarnessConfig_builder{
+		Models:     buildModels(),
+		AppDataDir: googleproto.String(defaultAppDataDir()),
+		CascadeId:  googleproto.String(s.conversationID),
+		Workspaces: buildWorkspaces(s.workspaces),
+	}
+	if si, ok := s.systemInstructions.(string); ok && si != "" {
+		// Like the Python SDK, a plain string is appended to the default
+		// agent system instructions rather than replacing them.
+		hc.SystemInstructions = proto.SystemInstructions_builder{
+			Appended: proto.AppendedSystemInstructions_builder{
+				AppendedSections: []*proto.AppendedSystemInstructions_Section{
+					proto.AppendedSystemInstructions_Section_builder{Content: googleproto.String(si)}.Build(),
+				},
+			}.Build(),
+		}.Build()
+	}
+	harnessConfig := hc.Build()
+
+	initEvent := proto.InitializeConversationEvent_builder{Config: harnessConfig}.Build()
 	initJSON, _ := protojson.Marshal(initEvent)
 	if err := ws.WriteMessage(websocket.TextMessage, initJSON); err != nil {
 		return nil, fmt.Errorf("failed to send init event: %w", err)
 	}
 
-	conn := &LocalConnection{
-		cmd:    cmd,
-		ws:     ws,
-		stderr: stderr,
-		steps:  make(chan Step, 100),
+	// The harness answers the init event with an InitializeConversationResponse.
+	_ = ws.SetReadDeadline(time.Now().Add(60 * time.Second))
+	_, rawInit, err := ws.ReadMessage()
+	_ = ws.SetReadDeadline(time.Time{})
+	if err != nil {
+		_ = ws.Close()
+		_ = cmd.Process.Kill()
+		return nil, fmt.Errorf("failed to initialize conversation: %w", err)
 	}
+	initResp := &proto.OutputEvent{}
+	if err := unmarshalOpts.Unmarshal(rawInit, initResp); err != nil {
+		_ = ws.Close()
+		_ = cmd.Process.Kill()
+		return nil, fmt.Errorf("failed to parse initialize response: %w", err)
+	}
+
+	conn := &LocalConnection{
+		cmd:       cmd,
+		ws:        ws,
+		stderr:    stderr,
+		steps:     make(chan Step, 100),
+		endResp:   make(chan struct{}, 1),
+		cascadeID: initResp.GetInitializeConversationResponse().GetCascadeId(),
+	}
+	conn.idle.Store(true)
 
 	go conn.readLoop()
 	go conn.stderrLoop()
@@ -170,24 +212,72 @@ type LocalConnection struct {
 	steps  chan Step
 	mu     sync.Mutex
 	closed bool
+
+	cascadeID string
+	idle      atomic.Bool
+	endResp   chan struct{}
 }
 
 func (c *LocalConnection) Send(ctx context.Context, prompt ContentPrimitive, options map[string]any) error {
-	var inputEvent proto.InputEvent
-	switch p := prompt.(type) {
-	case TextContent:
-		inputEvent.UserInput = string(p)
+	part, err := toProtoPart(prompt)
+	if err != nil {
+		return err
 	}
-	data, _ := protojson.Marshal(&inputEvent)
+	c.idle.Store(false)
+	return c.sendEvent(proto.InputEvent_builder{
+		UserInput: proto.UserInput_builder{Parts: []*proto.UserInput_Part{part}}.Build(),
+	}.Build())
+}
+
+func (c *LocalConnection) sendEvent(ev *proto.InputEvent) error {
+	data, err := protojson.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.ws.WriteMessage(websocket.TextMessage, data)
+}
+
+func toProtoPart(p ContentPrimitive) (*proto.UserInput_Part, error) {
+	var media BaseMedia
+	switch v := p.(type) {
+	case TextContent:
+		return proto.UserInput_Part_builder{Text: googleproto.String(string(v))}.Build(), nil
+	case Image:
+		media = v.BaseMedia
+	case Document:
+		media = v.BaseMedia
+	case Audio:
+		media = v.BaseMedia
+	case Video:
+		media = v.BaseMedia
+	default:
+		return nil, fmt.Errorf("unsupported prompt content type: %T", p)
+	}
+	m := proto.UserInput_Media_builder{MimeType: googleproto.String(media.MimeType), Data: media.Data}
+	if media.Description != nil {
+		m.Description = googleproto.String(*media.Description)
+	}
+	return proto.UserInput_Part_builder{Media: m.Build()}.Build(), nil
 }
 
 func (c *LocalConnection) ReceiveSteps(ctx context.Context) (<-chan Step, error) {
 	return c.steps, nil
 }
 
-func (c *LocalConnection) IsIdle() bool                          { return true }
-func (c *LocalConnection) WaitForIdle(ctx context.Context) error { return nil }
+func (c *LocalConnection) IsIdle() bool { return c.idle.Load() }
+
+func (c *LocalConnection) WaitForIdle(ctx context.Context) error {
+	for !c.idle.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	return nil
+}
 
 func (c *LocalConnection) Close(ctx context.Context) error {
 	c.mu.Lock()
@@ -196,6 +286,18 @@ func (c *LocalConnection) Close(ctx context.Context) error {
 		return nil
 	}
 	c.closed = true
+	c.mu.Unlock()
+	// Ask the harness to shut down its session cleanly before tearing down.
+	if data, err := protojson.Marshal(proto.InputEvent_builder{SessionEndRequest: googleproto.Bool(true)}.Build()); err == nil {
+		c.mu.Lock()
+		_ = c.ws.WriteMessage(websocket.TextMessage, data)
+		c.mu.Unlock()
+		select {
+		case <-c.endResp:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	c.mu.Lock()
 	c.ws.Close()
 	if c.cmd != nil && c.cmd.Process != nil {
 		return c.cmd.Process.Kill()
@@ -214,29 +316,111 @@ func (c *LocalConnection) readLoop() {
 			continue
 		}
 
-		var event proto.OutputEvent
-		if err := protojson.Unmarshal(message, &event); err != nil {
+		event := &proto.OutputEvent{}
+		if err := unmarshalOpts.Unmarshal(message, event); err != nil {
 			continue
 		}
 
-		if event.StepUpdate != nil {
-			step := mapProtoStepToSDK(event.StepUpdate)
-			c.steps <- step
+		switch event.WhichEvent() {
+		case proto.OutputEvent_StepUpdate_case:
+			c.steps <- mapProtoStepToSDK(event.GetStepUpdate())
+		case proto.OutputEvent_TrajectoryStateUpdate_case:
+			u := event.GetTrajectoryStateUpdate()
+			if u.GetParentTrajectoryId() != "" {
+				continue
+			}
+			switch u.GetState() {
+			case proto.TrajectoryStateUpdate_STATE_RUNNING:
+				c.idle.Store(false)
+			case proto.TrajectoryStateUpdate_STATE_FULLY_IDLE, proto.TrajectoryStateUpdate_STATE_CANCELLED:
+				c.idle.Store(true)
+			}
+		case proto.OutputEvent_ToolCall_case:
+			// Custom tools are not registered with the harness yet, so reply with
+			// an error instead of leaving the harness waiting forever.
+			tc := event.GetToolCall()
+			_ = c.sendEvent(proto.InputEvent_builder{ToolResponse: proto.ToolResponse_builder{
+				Id:           googleproto.String(tc.GetId()),
+				ErrorMessage: googleproto.String(fmt.Sprintf("tool %q is not available", tc.GetName())),
+			}.Build()}.Build())
+		case proto.OutputEvent_CallHookRequest_case:
+			// No hooks are enabled in HarnessConfig, so this is unexpected; allow.
+			_ = c.sendEvent(proto.InputEvent_builder{CallHookResponse: proto.CallHookResponse_builder{
+				RequestId:   googleproto.String(event.GetCallHookRequest().GetRequestId()),
+				EmptyResult: &proto.EmptyResult{},
+			}.Build()}.Build())
+		case proto.OutputEvent_PolicyDecisionRequest_case:
+			// No dynamic policy rules are sent, so defer to the harness defaults.
+			_ = c.sendEvent(proto.InputEvent_builder{PolicyDecisionResponse: proto.PolicyDecisionResponse_builder{
+				RequestId: googleproto.String(event.GetPolicyDecisionRequest().GetRequestId()),
+				Outcome:   proto.PolicyEvaluationOutcome_POLICY_EVALUATION_OUTCOME_NO_MATCH.Enum(),
+			}.Build()}.Build())
+		case proto.OutputEvent_SessionEndResponse_case:
+			select {
+			case c.endResp <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
 
+var unmarshalOpts = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+func buildModels() []*proto.ModelConfig {
+	apiKey := os.Getenv("GEMINI_API_KEY")
+	endpoint := func() *proto.GeminiAPIEndpoint {
+		return proto.GeminiAPIEndpoint_builder{
+			ApiKey:  googleproto.String(apiKey),
+			BaseUrl: googleproto.String(os.Getenv("GOOGLE_GEMINI_BASE_URL")),
+		}.Build()
+	}
+	return []*proto.ModelConfig{
+		proto.ModelConfig_builder{
+			Name:              googleproto.String(DefaultModel),
+			Types:             []proto.ModelType{proto.ModelType_MODEL_TYPE_TEXT},
+			GeminiApiEndpoint: endpoint(),
+		}.Build(),
+		proto.ModelConfig_builder{
+			Name:              googleproto.String(DefaultImageGenerationModel),
+			Types:             []proto.ModelType{proto.ModelType_MODEL_TYPE_IMAGE},
+			GeminiApiEndpoint: endpoint(),
+		}.Build(),
+	}
+}
+
+func buildWorkspaces(dirs []string) []*proto.Workspace {
+	var out []*proto.Workspace
+	for _, d := range dirs {
+		if abs, err := filepath.Abs(d); err == nil {
+			d = abs
+		}
+		out = append(out, proto.Workspace_builder{
+			FilesystemWorkspace: proto.FilesystemWorkspace_builder{Directory: googleproto.String(filepath.ToSlash(d))}.Build(),
+		}.Build())
+	}
+	return out
+}
+
+func defaultAppDataDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity")
+}
+
 func mapProtoStepToSDK(pb *proto.StepUpdate) Step {
 	s := Step{
-		ID:            pb.TrajectoryId,
-		StepIndex:     int(pb.StepIndex),
-		Content:       pb.Text,
-		ContentDelta:  pb.TextDelta,
-		Thinking:      pb.Thinking,
-		ThinkingDelta: pb.ThinkingDelta,
+		ID:            pb.GetTrajectoryId(),
+		StepIndex:     int(pb.GetStepIndex()),
+		Content:       pb.GetText(),
+		ContentDelta:  pb.GetTextDelta(),
+		Error:         pb.GetErrorMessage(),
+		Thinking:      pb.GetThinking(),
+		ThinkingDelta: pb.GetThinkingDelta(),
 	}
 
-	switch pb.Source {
+	switch pb.GetSource() {
 	case proto.StepUpdate_SOURCE_SYSTEM:
 		s.Source = StepSourceSystem
 	case proto.StepUpdate_SOURCE_USER:
@@ -247,7 +431,7 @@ func mapProtoStepToSDK(pb *proto.StepUpdate) Step {
 		s.Source = StepSourceUnknown
 	}
 
-	switch pb.Target {
+	switch pb.GetTarget() {
 	case proto.StepUpdate_TARGET_USER:
 		s.Target = StepTargetUser
 	case proto.StepUpdate_TARGET_MODEL:
@@ -258,7 +442,7 @@ func mapProtoStepToSDK(pb *proto.StepUpdate) Step {
 		s.Target = StepTargetUnknown
 	}
 
-	switch pb.State {
+	switch pb.GetState() {
 	case proto.StepUpdate_STATE_ACTIVE:
 		s.Status = StepStatusActive
 	case proto.StepUpdate_STATE_DONE:
