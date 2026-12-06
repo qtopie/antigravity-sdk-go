@@ -220,6 +220,8 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		policies:  s.dynamicPolicies,
 	}
 	conn.idle.Store(true)
+	conn.usage.setInitial(initResp.GetInitializeConversationResponse())
+	warnIfSandboxUnavailable(s.capabilities, conn.usage.sandbox)
 
 	go conn.readLoop()
 	go conn.stderrLoop()
@@ -241,6 +243,8 @@ type LocalConnection struct {
 
 	cascadeID string
 	policies  map[string]Policy
+	usageMu   sync.RWMutex
+	usage     usageTracker
 	idle      atomic.Bool
 	endResp   chan struct{}
 }
@@ -379,6 +383,10 @@ func (c *LocalConnection) readLoop() {
 		case proto.OutputEvent_PolicyDecisionRequest_case:
 			// Dynamic rules may block on user handlers, so evaluate off the read loop.
 			go c.handlePolicyRequest(event.GetPolicyDecisionRequest())
+		case proto.OutputEvent_UsageUpdate_case:
+			c.usageMu.Lock()
+			c.usage.apply(event.GetUsageUpdate())
+			c.usageMu.Unlock()
 		case proto.OutputEvent_SessionEndResponse_case:
 			select {
 			case c.endResp <- struct{}{}:
@@ -466,4 +474,29 @@ func (c *LocalConnection) stderrLoop() {
 			fmt.Printf("[Harness] %s\n", line)
 		}
 	}
+}
+
+// CumulativeUsage implements UsageReporter.
+func (c *LocalConnection) CumulativeUsage() UsageMetadata {
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
+	return c.usage.cumulative
+}
+
+// TrajectoryUsages implements UsageReporter.
+func (c *LocalConnection) TrajectoryUsages() map[string]UsageMetadata {
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
+	out := make(map[string]UsageMetadata, len(c.usage.perTraj))
+	for k, v := range c.usage.perTraj {
+		out[k] = v
+	}
+	return out
+}
+
+// SandboxStatus implements UsageReporter.
+func (c *LocalConnection) SandboxStatus() *SandboxStatus {
+	c.usageMu.RLock()
+	defer c.usageMu.RUnlock()
+	return c.usage.sandbox
 }

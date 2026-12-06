@@ -6,6 +6,7 @@ package antigravity
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 type ConversationState struct {
@@ -15,11 +16,13 @@ type ConversationState struct {
 	turnStartIndices  []int
 	compactionIndices []int
 	maxHistorySize    int
-	cumulativeUsage   UsageMetadata
-	turnUsage         *UsageMetadata
+	turnStartUsage    *UsageMetadata
 }
 
 const DefaultMaxHistorySize = 10000
+
+// idleGracePeriod bounds how long a finished response waits for the turn to go idle.
+const idleGracePeriod = 5 * time.Second
 
 func NewConversationState(conn Connection) *ConversationState {
 	return &ConversationState{
@@ -41,6 +44,10 @@ func (c *ConversationState) Send(ctx context.Context, prompt ContentPrimitive) e
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.turnStartIndices = append(c.turnStartIndices, len(c.steps))
+	if ur, ok := c.conn.(UsageReporter); ok {
+		start := ur.CumulativeUsage()
+		c.turnStartUsage = &start
+	}
 	return c.conn.Send(ctx, prompt, nil)
 }
 
@@ -80,6 +87,11 @@ func (c *ConversationState) ReceiveChunks(ctx context.Context) <-chan StreamChun
 
 			// Terminate ONLY if it's a completed MODEL response, or if the stream ends
 			if step.IsCompleteResponse != nil && *step.IsCompleteResponse {
+				// Let the harness finish the turn so the final usage update has landed
+				// before the caller reads LastTurnUsage.
+				idleCtx, cancel := context.WithTimeout(ctx, idleGracePeriod)
+				_ = c.conn.WaitForIdle(idleCtx)
+				cancel()
 				break
 			}
 		}
@@ -105,4 +117,46 @@ func (c *ConversationState) Chat(ctx context.Context, prompt ContentPrimitive) (
 
 func (c *ConversationState) Close(ctx context.Context) error {
 	return c.conn.Close(ctx)
+}
+
+// TotalUsage returns the token usage accumulated across all turns of the session. The second
+// result is false when the connection does not report usage.
+func (c *ConversationState) TotalUsage() (UsageMetadata, bool) {
+	ur, ok := c.conn.(UsageReporter)
+	if !ok {
+		return UsageMetadata{}, false
+	}
+	return ur.CumulativeUsage(), true
+}
+
+// TrajectoryUsages returns cumulative usage keyed by trajectory ID (main agent and subagents).
+func (c *ConversationState) TrajectoryUsages() map[string]UsageMetadata {
+	if ur, ok := c.conn.(UsageReporter); ok {
+		return ur.TrajectoryUsages()
+	}
+	return map[string]UsageMetadata{}
+}
+
+// LastTurnUsage returns the usage of the most recent turn, or nil if none was recorded.
+func (c *ConversationState) LastTurnUsage() *UsageMetadata {
+	c.mu.RLock()
+	start := c.turnStartUsage
+	c.mu.RUnlock()
+	ur, ok := c.conn.(UsageReporter)
+	if !ok || start == nil {
+		return nil
+	}
+	diff := ur.CumulativeUsage().Sub(*start)
+	if diff.IsZero() {
+		return nil
+	}
+	return &diff
+}
+
+// SandboxStatus returns the OS sandbox state reported by the harness, if any.
+func (c *ConversationState) SandboxStatus() *SandboxStatus {
+	if ur, ok := c.conn.(UsageReporter); ok {
+		return ur.SandboxStatus()
+	}
+	return nil
 }

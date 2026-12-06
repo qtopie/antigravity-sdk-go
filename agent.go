@@ -101,3 +101,36 @@ func (t Text) String() string { return t.Content }
 
 // ToolCall implements StreamChunk
 func (ToolCall) IsStreamChunk() {}
+
+// TotalUsage returns the token usage accumulated over the whole session (ok is false when
+// the session is not started or the connection does not report usage).
+func (a *Agent) TotalUsage() (usage UsageMetadata, ok bool) {
+	if cs, isState := a.conversation.(*ConversationState); isState {
+		return cs.TotalUsage()
+	}
+	return UsageMetadata{}, false
+}
+
+// LastTurnUsage returns the usage of the most recent turn, or nil if none was recorded.
+func (a *Agent) LastTurnUsage() *UsageMetadata {
+	if cs, ok := a.conversation.(*ConversationState); ok {
+		return cs.LastTurnUsage()
+	}
+	return nil
+}
+
+// TrajectoryUsages returns cumulative usage keyed by trajectory ID.
+func (a *Agent) TrajectoryUsages() map[string]UsageMetadata {
+	if cs, ok := a.conversation.(*ConversationState); ok {
+		return cs.TrajectoryUsages()
+	}
+	return map[string]UsageMetadata{}
+}
+
+// SandboxStatus returns the OS sandbox state reported by the harness, if any.
+func (a *Agent) SandboxStatus() *SandboxStatus {
+	if cs, ok := a.conversation.(*ConversationState); ok {
+		return cs.SandboxStatus()
+	}
+	return nil
+}

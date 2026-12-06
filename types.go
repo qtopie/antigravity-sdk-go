@@ -226,6 +226,8 @@ type UsageMetadata struct {
 	CandidatesTokenCount    *int `json:"candidates_token_count,omitempty"`
 	ThoughtsTokenCount      *int `json:"thoughts_token_count,omitempty"`
 	TotalTokenCount         *int `json:"total_token_count,omitempty"`
+	// ServiceTier is the tier the backend reported (for example "standard"), if any.
+	ServiceTier *string `json:"service_tier,omitempty"`
 }
 
 type StepType string
