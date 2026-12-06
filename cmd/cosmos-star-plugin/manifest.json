@@ -1,0 +1,10 @@
+{
+  "schema_version": "v1",
+  "sdk_version": ">=0.1.0 <0.2.0",
+  "name": "Cosmos Agents (Antigravity SDK Experts)",
+  "version": "0.1.0",
+  "src": "cosmos-agents-plugin",
+  "provides": [
+    { "id": "ext.cosmos.agents", "capabilities": ["lifecycle", "agent"] }
+  ]
+}

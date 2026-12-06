@@ -1,6 +1,7 @@
 # Compiled binaries
 /hello_world
 /localharness
+/cmd/cosmos-star-plugin/cosmos-star-plugin
 examples/hello_world/hello_world
 *.exe
 *.out
