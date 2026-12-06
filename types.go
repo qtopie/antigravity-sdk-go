@@ -156,15 +156,79 @@ type RunCommandConfig struct {
 }
 
 type CapabilitiesConfig struct {
-	EnableSubagents      bool              `json:"enable_subagents"`
-	EnabledTools         []BuiltinTool     `json:"enabled_tools,omitempty"`
-	DisabledTools        []BuiltinTool     `json:"disabled_tools,omitempty"`
-	CompactionThreshold  *int              `json:"compaction_threshold,omitempty"`
-	ImageModel           string            `json:"image_model"`
-	FinishToolSchemaJSON *string           `json:"finish_tool_schema_json,omitempty"`
-	MaxSubagentDepth     *int              `json:"max_subagent_depth,omitempty"`
-	AllowedSubagents     []string          `json:"allowed_subagents,omitempty"`
-	RunCommand           *RunCommandConfig `json:"run_command,omitempty"`
+	EnableSubagents      bool                        `json:"enable_subagents"`
+	EnabledTools         []BuiltinTool               `json:"enabled_tools,omitempty"`
+	DisabledTools        []BuiltinTool               `json:"disabled_tools,omitempty"`
+	CompactionThreshold  *int                        `json:"compaction_threshold,omitempty"`
+	ImageModel           string                      `json:"image_model"`
+	FinishToolSchemaJSON *string                     `json:"finish_tool_schema_json,omitempty"`
+	MaxSubagentDepth     *int                        `json:"max_subagent_depth,omitempty"`
+	AllowedSubagents     []string                    `json:"allowed_subagents,omitempty"`
+	RunCommand           *RunCommandConfig           `json:"run_command,omitempty"`
+	AgentBehavior        AgentBehavior               `json:"agent_behavior,omitempty"`
+	ToolOutputTruncation *ToolOutputTruncationConfig `json:"tool_output_truncation,omitempty"`
+	MCPMaxOutputBytes    *int32                      `json:"mcp_max_output_bytes,omitempty"`
+}
+
+// AgentBehavior controls how the agent operates.
+type AgentBehavior string
+
+const (
+	AgentBehaviorAutonomous  AgentBehavior = "autonomous"
+	AgentBehaviorInteractive AgentBehavior = "interactive"
+	AgentBehaviorMinimal     AgentBehavior = "minimal"
+)
+
+// ToolOutputTruncationConfig caps large tool outputs.
+type ToolOutputTruncationConfig struct {
+	MaxTokens int32 `json:"max_tokens"`
+}
+
+// CompactionConfig configures context compaction thresholds and limits.
+type CompactionConfig struct {
+	TokenThreshold             *uint32 `json:"token_threshold,omitempty"`
+	CheckpointIntervalTokens   *uint32 `json:"checkpoint_interval_tokens,omitempty"`
+	MaxContextTokens           *uint32 `json:"max_context_tokens,omitempty"`
+	SummaryPromptOverride      *string `json:"summary_prompt_override,omitempty"`
+	UseModelReportedTokenCount *bool   `json:"use_model_reported_token_count,omitempty"`
+	IncludeLastUserMessage     *bool   `json:"include_last_user_message,omitempty"`
+}
+
+// ModelAPIRetryConfig configures exponential backoff for transient API errors.
+type ModelAPIRetryConfig struct {
+	MaxRetries             *uint32  `json:"max_retries,omitempty"`
+	InitialSleepDurationMs *uint32  `json:"initial_sleep_duration_ms,omitempty"`
+	ExponentialMultiplier  *float64 `json:"exponential_multiplier,omitempty"`
+	JitterRange            *float64 `json:"jitter_range,omitempty"`
+}
+
+// ModelOutputRetryConfig configures retries for invalid model output.
+type ModelOutputRetryConfig struct {
+	MaxRetries *uint32 `json:"max_retries,omitempty"`
+}
+
+// RetryConfig combines API and model output retry settings.
+type RetryConfig struct {
+	APIRetry         *ModelAPIRetryConfig    `json:"api_retry,omitempty"`
+	ModelOutputRetry *ModelOutputRetryConfig `json:"model_output_retry,omitempty"`
+}
+
+// BudgetScope controls how budget caps are evaluated.
+type BudgetScope string
+
+const (
+	BudgetScopeLifetime       BudgetScope = "LIFETIME"
+	BudgetScopeForwardLooking BudgetScope = "FORWARD_LOOKING"
+)
+
+// BudgetConfig sets session-level call and token limits.
+type BudgetConfig struct {
+	MaxModelCalls   *int32      `json:"max_model_calls,omitempty"`
+	MaxToolCalls    *int32      `json:"max_tool_calls,omitempty"`
+	MaxInputTokens  *int64      `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens *int64      `json:"max_output_tokens,omitempty"`
+	MaxTotalTokens  *int64      `json:"max_total_tokens,omitempty"`
+	Scope           BudgetScope `json:"scope,omitempty"`
 }
 
 // ActiveTools resolves the set of enabled builtin tools: EnabledTools wins, otherwise
@@ -181,24 +245,36 @@ func (c CapabilitiesConfig) ActiveTools() map[BuiltinTool]bool {
 }
 
 type McpStdioServer struct {
-	Command string   `json:"command"`
-	Type    string   `json:"type"` // always "stdio"
-	Args    []string `json:"args,omitempty"`
+	Name               string            `json:"name"`
+	Command            string            `json:"command"`
+	Type               string            `json:"type"` // always "stdio"
+	Args               []string          `json:"args,omitempty"`
+	Env                map[string]string `json:"env,omitempty"`
+	EnabledTools       []string          `json:"enabled_tools,omitempty"`
+	DisabledTools      []string          `json:"disabled_tools,omitempty"`
+	TimeoutSeconds     *int32            `json:"timeout_seconds,omitempty"`
+	ForceAllToolsEager bool              `json:"force_all_tools_eager,omitempty"`
 }
 
 type McpSseServer struct {
+	Name    string            `json:"name"`
 	URL     string            `json:"url"`
 	Type    string            `json:"type"` // always "sse"
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
 type McpStreamableHttpServer struct {
-	URL              string            `json:"url"`
-	Type             string            `json:"type"` // always "http"
-	Headers          map[string]string `json:"headers,omitempty"`
-	Timeout          float64           `json:"timeout"`
-	SSEReadTimeout   float64           `json:"sse_read_timeout"`
-	TerminateOnClose bool              `json:"terminate_on_close"`
+	Name               string            `json:"name"`
+	URL                string            `json:"url"`
+	Type               string            `json:"type"` // always "http"
+	Headers            map[string]string `json:"headers,omitempty"`
+	Timeout            float64           `json:"timeout"`
+	SSEReadTimeout     float64           `json:"sse_read_timeout"`
+	TerminateOnClose   bool              `json:"terminate_on_close"`
+	EnabledTools       []string          `json:"enabled_tools,omitempty"`
+	DisabledTools      []string          `json:"disabled_tools,omitempty"`
+	TimeoutSeconds     *int32            `json:"timeout_seconds,omitempty"`
+	ForceAllToolsEager bool              `json:"force_all_tools_eager,omitempty"`
 }
 
 type McpServerConfig interface {

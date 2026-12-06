@@ -30,6 +30,9 @@ type AgentConfig struct {
 	SaveDir                 string
 	AppDataDir              string
 	Env                     map[string]string
+	RetryConfig             *RetryConfig
+	BudgetConfig            *BudgetConfig
+	CompactionConfig        *CompactionConfig
 	CreateStrategy          func(tools []any, hooks []any) (ConnectionStrategy, error)
 }
 

@@ -50,6 +50,10 @@ type LocalConnectionStrategy struct {
 	project                 string
 	location                string
 	env                     map[string]string
+	mcpServers              []*proto.McpServerConfig
+	retryConfig             *RetryConfig
+	budgetConfig            *BudgetConfig
+	compactionConfig        *CompactionConfig
 	policies                []Policy
 	dynamicPolicies         map[string]Policy
 	configErr               error
@@ -99,6 +103,10 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		vertex = v1 == "true" || v1 == "1" || v1 == "TRUE" || v2 == "true" || v2 == "1" || v2 == "TRUE"
 	}
 
+	if config.ResponseSchema != nil && config.Capabilities.FinishToolSchemaJSON == nil {
+		config.Capabilities.FinishToolSchemaJSON = config.ResponseSchema
+	}
+
 	strategy := &LocalConnectionStrategy{
 		binaryPath:              binaryPath,
 		geminiConfig:            GeminiConfig{},
@@ -117,10 +125,17 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		project:                 config.Project,
 		location:                config.Location,
 		env:                     envCopy,
+		retryConfig:             config.RetryConfig,
+		budgetConfig:            config.BudgetConfig,
+		compactionConfig:        config.CompactionConfig,
 	}
 
 	if config.AppDataDir != "" && !filepath.IsAbs(config.AppDataDir) {
 		strategy.configErr = fmt.Errorf("app_data_dir must be an absolute path, got %q", config.AppDataDir)
+	}
+
+	if strategy.configErr == nil && len(config.MCPServers) > 0 {
+		strategy.mcpServers, strategy.configErr = toProtoMcpServers(config.MCPServers)
 	}
 
 	if strategy.configErr == nil && len(config.Tools) > 0 {
@@ -236,6 +251,8 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		CascadeId:               googleproto.String(s.conversationID),
 		SessionContinuationMode: toProtoSessionContinuationMode(s.sessionContinuationMode).Enum(),
 		Workspaces:              buildWorkspaces(s.workspaces),
+		McpServers:              s.mcpServers,
+		AgentBehavior:           toProtoAgentBehavior(s.capabilities.AgentBehavior).Enum(),
 	}
 	if si, ok := s.systemInstructions.(string); ok && si != "" {
 		// Like the Python SDK, a plain string is appended to the default
@@ -251,8 +268,23 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 	if v := s.capabilities.FinishToolSchemaJSON; v != nil {
 		hc.FinishToolSchemaJson = googleproto.String(*v)
 	}
-	if v := s.capabilities.CompactionThreshold; v != nil {
-		hc.CompactionThreshold = googleproto.Uint32(uint32(*v))
+	if compProto, legacyThreshold := buildCompactionConfigProto(s.compactionConfig, s.capabilities); compProto != nil {
+		hc.CompactionConfig = compProto
+		if legacyThreshold > 0 {
+			hc.CompactionThreshold = googleproto.Uint32(legacyThreshold)
+		}
+	}
+	if r := buildRetryConfigProto(s.retryConfig); r != nil {
+		hc.RetryConfig = r
+	}
+	if b := buildBudgetConfigProto(s.budgetConfig); b != nil {
+		hc.BudgetConfig = b
+	}
+	if t := buildToolOutputTruncationProto(s.capabilities.ToolOutputTruncation); t != nil {
+		hc.ToolOutputTruncation = t
+	}
+	if v := s.capabilities.MCPMaxOutputBytes; v != nil {
+		hc.McpMaxOutputBytes = googleproto.Int32(*v)
 	}
 	if len(s.policies) > 0 {
 		hc.PolicyConfig, s.dynamicPolicies = toProtoPolicyConfig(s.policies)
