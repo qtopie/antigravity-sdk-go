@@ -74,26 +74,100 @@ type TemplatedSystemInstructions struct {
 type BuiltinTool string
 
 const (
-	BuiltinToolListDir       BuiltinTool = "list_directory"
-	BuiltinToolSearchDir     BuiltinTool = "search_directory"
-	BuiltinToolFindFile      BuiltinTool = "find_file"
-	BuiltinToolViewFile      BuiltinTool = "view_file"
-	BuiltinToolCreateFile    BuiltinTool = "create_file"
-	BuiltinToolEditFile      BuiltinTool = "edit_file"
-	BuiltinToolRunCommand    BuiltinTool = "run_command"
-	BuiltinToolAskQuestion   BuiltinTool = "ask_question"
-	BuiltinToolStartSubagent BuiltinTool = "start_subagent"
-	BuiltinToolGenerateImage BuiltinTool = "generate_image"
-	BuiltinToolFinish        BuiltinTool = "finish"
+	BuiltinToolListDir        BuiltinTool = "list_directory"
+	BuiltinToolSearchDir      BuiltinTool = "search_directory"
+	BuiltinToolFindFile       BuiltinTool = "find_file"
+	BuiltinToolViewFile       BuiltinTool = "view_file"
+	BuiltinToolCreateFile     BuiltinTool = "create_file"
+	BuiltinToolEditFile       BuiltinTool = "edit_file"
+	BuiltinToolRunCommand     BuiltinTool = "run_command"
+	BuiltinToolAskQuestion    BuiltinTool = "ask_question"
+	BuiltinToolInvokeSubagent BuiltinTool = "invoke_subagent"
+	BuiltinToolRunWorkflow    BuiltinTool = "run_workflow"
+	BuiltinToolGenerateImage  BuiltinTool = "generate_image"
+	BuiltinToolSearchWeb      BuiltinTool = "search_web"
+	BuiltinToolReadURLContent BuiltinTool = "read_url_content"
+	BuiltinToolSchedule       BuiltinTool = "schedule"
+	BuiltinToolFinish         BuiltinTool = "finish"
+
+	// BuiltinToolStartSubagent is the deprecated name of BuiltinToolInvokeSubagent.
+	BuiltinToolStartSubagent = BuiltinToolInvokeSubagent
 )
 
+// allBuiltinTools lists every builtin tool in declaration order.
+var allBuiltinTools = []BuiltinTool{
+	BuiltinToolListDir, BuiltinToolSearchDir, BuiltinToolFindFile, BuiltinToolViewFile,
+	BuiltinToolCreateFile, BuiltinToolEditFile, BuiltinToolRunCommand, BuiltinToolAskQuestion,
+	BuiltinToolInvokeSubagent, BuiltinToolRunWorkflow, BuiltinToolGenerateImage,
+	BuiltinToolSearchWeb, BuiltinToolReadURLContent, BuiltinToolSchedule, BuiltinToolFinish,
+}
+
+// DeprecatedBuiltinTools returns the legacy tools that are off unless explicitly enabled.
+func DeprecatedBuiltinTools() []BuiltinTool {
+	return []BuiltinTool{BuiltinToolListDir, BuiltinToolSearchDir, BuiltinToolFindFile}
+}
+
+// DefaultBuiltinTools returns the default tool set for autonomous agents: everything
+// except ask_question and the deprecated tools.
+func DefaultBuiltinTools() []BuiltinTool {
+	excluded := toolSet(append(DeprecatedBuiltinTools(), BuiltinToolAskQuestion))
+	var out []BuiltinTool
+	for _, t := range allBuiltinTools {
+		if !excluded[t] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ReadOnlyBuiltinTools returns the tools that only read state.
+func ReadOnlyBuiltinTools() []BuiltinTool {
+	return []BuiltinTool{BuiltinToolViewFile, BuiltinToolReadURLContent, BuiltinToolSchedule, BuiltinToolFinish}
+}
+
+// FileBuiltinTools returns the tools that operate on a file path.
+func FileBuiltinTools() []BuiltinTool {
+	return []BuiltinTool{BuiltinToolViewFile, BuiltinToolCreateFile, BuiltinToolEditFile}
+}
+
+func toolSet(ts []BuiltinTool) map[BuiltinTool]bool {
+	m := make(map[BuiltinTool]bool, len(ts))
+	for _, t := range ts {
+		m[t] = true
+	}
+	return m
+}
+
+// RunCommandConfig tunes the run_command builtin tool.
+type RunCommandConfig struct {
+	TimeoutSeconds *float64 `json:"timeout_seconds,omitempty"`
+	EnableDaemons  bool     `json:"enable_daemons"`
+	EnableSandbox  bool     `json:"enable_sandbox"`
+}
+
 type CapabilitiesConfig struct {
-	EnableSubagents      bool          `json:"enable_subagents"`
-	EnabledTools         []BuiltinTool `json:"enabled_tools,omitempty"`
-	DisabledTools        []BuiltinTool `json:"disabled_tools,omitempty"`
-	CompactionThreshold  *int          `json:"compaction_threshold,omitempty"`
-	ImageModel           string        `json:"image_model"`
-	FinishToolSchemaJSON *string       `json:"finish_tool_schema_json,omitempty"`
+	EnableSubagents      bool              `json:"enable_subagents"`
+	EnabledTools         []BuiltinTool     `json:"enabled_tools,omitempty"`
+	DisabledTools        []BuiltinTool     `json:"disabled_tools,omitempty"`
+	CompactionThreshold  *int              `json:"compaction_threshold,omitempty"`
+	ImageModel           string            `json:"image_model"`
+	FinishToolSchemaJSON *string           `json:"finish_tool_schema_json,omitempty"`
+	MaxSubagentDepth     *int              `json:"max_subagent_depth,omitempty"`
+	AllowedSubagents     []string          `json:"allowed_subagents,omitempty"`
+	RunCommand           *RunCommandConfig `json:"run_command,omitempty"`
+}
+
+// ActiveTools resolves the set of enabled builtin tools: EnabledTools wins, otherwise
+// the defaults minus DisabledTools.
+func (c CapabilitiesConfig) ActiveTools() map[BuiltinTool]bool {
+	if c.EnabledTools != nil {
+		return toolSet(c.EnabledTools)
+	}
+	active := toolSet(DefaultBuiltinTools())
+	for _, t := range c.DisabledTools {
+		delete(active, t)
+	}
+	return active
 }
 
 type McpStdioServer struct {
@@ -132,6 +206,8 @@ type ToolCall struct {
 	Args          map[string]any `json:"args,omitempty"`
 	ID            *string        `json:"id,omitempty"`
 	CanonicalPath *string        `json:"canonical_path,omitempty"`
+	StepID        string         `json:"step_id,omitempty"`
+	ServerName    *string        `json:"server_name,omitempty"`
 }
 
 type ToolResult struct {
@@ -160,6 +236,7 @@ const (
 	StepTypeSystemMessage StepType = "SYSTEM_MESSAGE"
 	StepTypeCompaction    StepType = "COMPACTION"
 	StepTypeFinish        StepType = "FINISH"
+	StepTypeThinking      StepType = "THINKING"
 	StepTypeUnknown       StepType = "UNKNOWN"
 )
 
@@ -176,6 +253,7 @@ type StepTarget string
 
 const (
 	StepTargetUser        StepTarget = "TARGET_USER"
+	StepTargetModel       StepTarget = "TARGET_MODEL"
 	StepTargetEnvironment StepTarget = "TARGET_ENVIRONMENT"
 	StepTargetUnspecified StepTarget = "TARGET_UNSPECIFIED"
 	StepTargetUnknown     StepTarget = "UNKNOWN"
@@ -194,6 +272,9 @@ const (
 
 type Step struct {
 	ID                 string         `json:"id"`
+	TrajectoryID       string         `json:"trajectory_id,omitempty"`
+	ParentTrajectoryID string         `json:"parent_trajectory_id,omitempty"`
+	HTTPCode           int            `json:"http_code,omitempty"`
 	StepIndex          int            `json:"step_index"`
 	Type               StepType       `json:"type"`
 	Source             StepSource     `json:"source"`

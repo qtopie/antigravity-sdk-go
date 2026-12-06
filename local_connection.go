@@ -40,6 +40,9 @@ type LocalConnectionStrategy struct {
 	conversationID     string
 	saveDir            string
 	workspaces         []string
+	policies           []Policy
+	dynamicPolicies    map[string]Policy
+	configErr          error
 }
 
 func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
@@ -58,7 +61,7 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		}
 	}
 
-	return &LocalConnectionStrategy{
+	strategy := &LocalConnectionStrategy{
 		binaryPath:         binaryPath,
 		geminiConfig:       GeminiConfig{},
 		systemInstructions: config.SystemInstructions,
@@ -66,9 +69,21 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		workspaces:         []string{"."},
 		saveDir:            filepath.Join(os.TempDir(), "antigravity"),
 	}
+
+	// Like the Python LocalAgentConfig, a nil policy list defaults to ConfirmRunCommand
+	// (run_command denied, everything else allowed); an explicit empty list disables policies.
+	if config.Policies == nil {
+		strategy.policies = ConfirmRunCommand(nil)
+	} else {
+		strategy.policies, strategy.configErr = FlattenPolicies(config.Policies)
+	}
+	return strategy
 }
 
 func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, error) {
+	if s.configErr != nil {
+		return nil, fmt.Errorf("invalid agent config: %w", s.configErr)
+	}
 	cmd := exec.CommandContext(ctx, s.binaryPath)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -145,10 +160,11 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 	}
 
 	hc := proto.HarnessConfig_builder{
-		Models:     buildModels(),
-		AppDataDir: googleproto.String(defaultAppDataDir()),
-		CascadeId:  googleproto.String(s.conversationID),
-		Workspaces: buildWorkspaces(s.workspaces),
+		Models:           buildModels(s.capabilities.ImageModel),
+		HarnessSideTools: buildHarnessSideTools(s.capabilities),
+		AppDataDir:       googleproto.String(defaultAppDataDir()),
+		CascadeId:        googleproto.String(s.conversationID),
+		Workspaces:       buildWorkspaces(s.workspaces),
 	}
 	if si, ok := s.systemInstructions.(string); ok && si != "" {
 		// Like the Python SDK, a plain string is appended to the default
@@ -160,6 +176,15 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 				},
 			}.Build(),
 		}.Build()
+	}
+	if v := s.capabilities.FinishToolSchemaJSON; v != nil {
+		hc.FinishToolSchemaJson = googleproto.String(*v)
+	}
+	if v := s.capabilities.CompactionThreshold; v != nil {
+		hc.CompactionThreshold = googleproto.Uint32(uint32(*v))
+	}
+	if len(s.policies) > 0 {
+		hc.PolicyConfig, s.dynamicPolicies = toProtoPolicyConfig(s.policies)
 	}
 	harnessConfig := hc.Build()
 
@@ -192,6 +217,7 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		steps:     make(chan Step, 100),
 		endResp:   make(chan struct{}, 1),
 		cascadeID: initResp.GetInitializeConversationResponse().GetCascadeId(),
+		policies:  s.dynamicPolicies,
 	}
 	conn.idle.Store(true)
 
@@ -214,6 +240,7 @@ type LocalConnection struct {
 	closed bool
 
 	cascadeID string
+	policies  map[string]Policy
 	idle      atomic.Bool
 	endResp   chan struct{}
 }
@@ -350,11 +377,8 @@ func (c *LocalConnection) readLoop() {
 				EmptyResult: &proto.EmptyResult{},
 			}.Build()}.Build())
 		case proto.OutputEvent_PolicyDecisionRequest_case:
-			// No dynamic policy rules are sent, so defer to the harness defaults.
-			_ = c.sendEvent(proto.InputEvent_builder{PolicyDecisionResponse: proto.PolicyDecisionResponse_builder{
-				RequestId: googleproto.String(event.GetPolicyDecisionRequest().GetRequestId()),
-				Outcome:   proto.PolicyEvaluationOutcome_POLICY_EVALUATION_OUTCOME_NO_MATCH.Enum(),
-			}.Build()}.Build())
+			// Dynamic rules may block on user handlers, so evaluate off the read loop.
+			go c.handlePolicyRequest(event.GetPolicyDecisionRequest())
 		case proto.OutputEvent_SessionEndResponse_case:
 			select {
 			case c.endResp <- struct{}{}:
@@ -366,8 +390,33 @@ func (c *LocalConnection) readLoop() {
 
 var unmarshalOpts = protojson.UnmarshalOptions{DiscardUnknown: true}
 
-func buildModels() []*proto.ModelConfig {
+func (c *LocalConnection) handlePolicyRequest(req *proto.PolicyDecisionRequest) {
+	args := req.GetToolArgs()
+	call := ToolCall{Name: args.GetToolName(), Args: jsonArgs(args.GetArgumentsJson())}
+	if srv := args.GetServerName(); srv != "" {
+		call.ServerName = &srv
+	}
+	outcome, reason := func() (outcome proto.PolicyEvaluationOutcome, reason string) {
+		defer func() {
+			if r := recover(); r != nil { // a panicking predicate/handler must fail closed
+				outcome, reason = proto.PolicyEvaluationOutcome_POLICY_EVALUATION_OUTCOME_DENY, fmt.Sprintf("Policy evaluation error: %v", r)
+			}
+		}()
+		return evaluateDynamicPolicy(c.policies, req.GetRuleId(), req.GetReason(), call)
+	}()
+	_ = c.sendEvent(proto.InputEvent_builder{PolicyDecisionResponse: proto.PolicyDecisionResponse_builder{
+		RequestId:  googleproto.String(req.GetRequestId()),
+		Outcome:    outcome.Enum(),
+		DenyReason: googleproto.String(reason),
+	}.Build()}.Build())
+}
+
+func buildModels(imageModel string) []*proto.ModelConfig {
 	apiKey := os.Getenv("GEMINI_API_KEY")
+	imageModelName := DefaultImageGenerationModel
+	if imageModel != "" {
+		imageModelName = imageModel
+	}
 	endpoint := func() *proto.GeminiAPIEndpoint {
 		return proto.GeminiAPIEndpoint_builder{
 			ApiKey:  googleproto.String(apiKey),
@@ -381,7 +430,7 @@ func buildModels() []*proto.ModelConfig {
 			GeminiApiEndpoint: endpoint(),
 		}.Build(),
 		proto.ModelConfig_builder{
-			Name:              googleproto.String(DefaultImageGenerationModel),
+			Name:              googleproto.String(imageModelName),
 			Types:             []proto.ModelType{proto.ModelType_MODEL_TYPE_IMAGE},
 			GeminiApiEndpoint: endpoint(),
 		}.Build(),
@@ -407,54 +456,6 @@ func defaultAppDataDir() string {
 		return ""
 	}
 	return filepath.Join(home, ".gemini", "antigravity")
-}
-
-func mapProtoStepToSDK(pb *proto.StepUpdate) Step {
-	s := Step{
-		ID:            pb.GetTrajectoryId(),
-		StepIndex:     int(pb.GetStepIndex()),
-		Content:       pb.GetText(),
-		ContentDelta:  pb.GetTextDelta(),
-		Error:         pb.GetErrorMessage(),
-		Thinking:      pb.GetThinking(),
-		ThinkingDelta: pb.GetThinkingDelta(),
-	}
-
-	switch pb.GetSource() {
-	case proto.StepUpdate_SOURCE_SYSTEM:
-		s.Source = StepSourceSystem
-	case proto.StepUpdate_SOURCE_USER:
-		s.Source = StepSourceUser
-	case proto.StepUpdate_SOURCE_MODEL:
-		s.Source = StepSourceModel
-	default:
-		s.Source = StepSourceUnknown
-	}
-
-	switch pb.GetTarget() {
-	case proto.StepUpdate_TARGET_USER:
-		s.Target = StepTargetUser
-	case proto.StepUpdate_TARGET_MODEL:
-		s.Target = StepTargetEnvironment
-	case proto.StepUpdate_TARGET_ENVIRONMENT:
-		s.Target = StepTargetEnvironment
-	default:
-		s.Target = StepTargetUnknown
-	}
-
-	switch pb.GetState() {
-	case proto.StepUpdate_STATE_ACTIVE:
-		s.Status = StepStatusActive
-	case proto.StepUpdate_STATE_DONE:
-		s.Status = StepStatusDone
-		isComp := true
-		s.IsCompleteResponse = &isComp
-	case proto.StepUpdate_STATE_WAITING_FOR_USER:
-		s.Status = StepStatusWaitingForUser
-	case proto.StepUpdate_STATE_ERROR:
-		s.Status = StepStatusError
-	}
-	return s
 }
 
 func (c *LocalConnection) stderrLoop() {

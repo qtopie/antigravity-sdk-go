@@ -79,7 +79,7 @@ func (c *ConversationState) ReceiveChunks(ctx context.Context) <-chan StreamChun
 			}
 
 			// Terminate ONLY if it's a completed MODEL response, or if the stream ends
-			if step.Source == StepSourceModel && step.Status == StepStatusDone {
+			if step.IsCompleteResponse != nil && *step.IsCompleteResponse {
 				break
 			}
 		}
