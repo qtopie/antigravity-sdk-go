@@ -181,3 +181,16 @@ go generate ./...
 # Download for cross-compiling (e.g. to linux/arm64)
 GOOS=linux GOARCH=arm64 go generate ./...
 ```
+
+### Platform Matrix (`localharness` v0.1.24)
+
+| OS / Arch | PyPI Wheel Available | Runtime Status |
+|---|---|---|
+| `linux/amd64` | Yes (`manylinux_2_17_x86_64`) | Verified end-to-end |
+| `linux/arm64` | Yes (`manylinux_2_17_aarch64`) | Binary available, unverified here |
+| `linux/riscv64` | No | Unsupported by upstream |
+| `darwin/arm64` | Yes (`macosx_11_0_arm64`) | Binary available, unverified here |
+| `darwin/amd64` | Yes (`macosx_11_0_x86_64`) | Binary available in 0.1.24, unverified here |
+| `windows/amd64`, `windows/arm64` | Yes | Binary available, unverified here |
+
+You can also override the embedded binary at runtime with `ANTIGRAVITY_HARNESS_PATH`.

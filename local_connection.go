@@ -162,6 +162,7 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		return nil, fmt.Errorf("invalid agent config: %w", s.configErr)
 	}
 	cmd := exec.CommandContext(ctx, s.binaryPath)
+	configureProcessGroup(cmd)
 	if len(s.env) > 0 {
 		merged := os.Environ()
 		for k, v := range s.env {
@@ -240,7 +241,7 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		}
 	}
 	if ws == nil {
-		_ = cmd.Process.Kill()
+		_ = killProcessTree(cmd)
 		return nil, fmt.Errorf("failed to connect to websocket: %w", dialErr)
 	}
 
@@ -309,13 +310,13 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 	_ = ws.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = ws.Close()
-		_ = cmd.Process.Kill()
+		_ = killProcessTree(cmd)
 		return nil, fmt.Errorf("failed to initialize conversation: %w", err)
 	}
 	initResp := &proto.OutputEvent{}
 	if err := unmarshalOpts.Unmarshal(rawInit, initResp); err != nil {
 		_ = ws.Close()
-		_ = cmd.Process.Kill()
+		_ = killProcessTree(cmd)
 		return nil, fmt.Errorf("failed to parse initialize response: %w", err)
 	}
 
@@ -450,10 +451,11 @@ func (c *LocalConnection) Close(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.ws.Close()
+	err := killProcessTree(c.cmd)
 	if c.cmd != nil && c.cmd.Process != nil {
-		return c.cmd.Process.Kill()
+		_ = c.cmd.Wait()
 	}
-	return nil
+	return err
 }
 
 func (c *LocalConnection) readLoop() {
