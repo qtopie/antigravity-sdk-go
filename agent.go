@@ -9,15 +9,28 @@ import (
 )
 
 type AgentConfig struct {
-	SystemInstructions any
-	Capabilities       CapabilitiesConfig
-	Tools              []any
-	MCPServers         []McpServerConfig
-	ResponseSchema     *string
-	Hooks              []any
-	Triggers           []any
-	Policies           []any
-	CreateStrategy     func(tools []any, hooks []any) (ConnectionStrategy, error)
+	SystemInstructions      any
+	Capabilities            CapabilitiesConfig
+	Tools                   []any
+	MCPServers              []McpServerConfig
+	ResponseSchema          *string
+	Hooks                   []any
+	Triggers                []any
+	Policies                []any
+	Model                   string
+	ThinkingLevel           ThinkingLevel
+	APIKey                  string
+	BaseURL                 string
+	Vertex                  bool
+	Project                 string
+	Location                string
+	Workspaces              []string
+	ConversationID          string
+	SessionContinuationMode SessionContinuationMode
+	SaveDir                 string
+	AppDataDir              string
+	Env                     map[string]string
+	CreateStrategy          func(tools []any, hooks []any) (ConnectionStrategy, error)
 }
 
 type ConnectionStrategy interface {

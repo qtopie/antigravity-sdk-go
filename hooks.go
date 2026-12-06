@@ -61,6 +61,29 @@ type TransformHook[T any, R any] interface {
 	Run(ctx context.Context, hctx *HookContext, data T) (R, error)
 }
 
+// StopDecision controls whether an agent stops or continues after a turn.
+type StopDecision string
+
+const (
+	StopDecisionAllowStop StopDecision = "ALLOW_STOP"
+	StopDecisionContinue  StopDecision = "CONTINUE"
+)
+
+// StopArgs carries context passed to StopHooks.
+type StopArgs struct {
+	ResponseText      string `json:"response_text,omitempty"`
+	TrajectoryID      string `json:"trajectory_id,omitempty"`
+	ContinuationCount int    `json:"continuation_count,omitempty"`
+	StopReason        string `json:"stop_reason,omitempty"`
+	ErrorMessage      string `json:"error_message,omitempty"`
+}
+
+// StopHookResult is returned by StopHooks.
+type StopHookResult struct {
+	Decision StopDecision `json:"decision"`
+	Reason   string       `json:"reason,omitempty"`
+}
+
 // Concrete hook types
 
 type PreTurnHook DecideHook[ContentPrimitive]
@@ -72,6 +95,7 @@ type OnInteractionHook TransformHook[AskQuestionInteractionSpec, QuestionHookRes
 type OnCompactionHook InspectHook[any]
 type OnSessionStartHook InspectHook[any]
 type OnSessionEndHook InspectHook[any]
+type StopHook TransformHook[StopArgs, StopHookResult]
 
 // Hook is a marker interface for all hooks
 type Hook any
@@ -93,5 +117,25 @@ func (f DecideFunc[T]) Run(ctx context.Context, hctx *HookContext, data T) (Hook
 type TransformFunc[T any, R any] func(ctx context.Context, hctx *HookContext, data T) (R, error)
 
 func (f TransformFunc[T, R]) Run(ctx context.Context, hctx *HookContext, data T) (R, error) {
+	return f(ctx, hctx, data)
+}
+
+// Distinct functional types for hooks that share the InspectHook[any] signature so
+// HookRunner.RegisterHook can tell them apart in a type switch.
+type OnSessionStartFunc func(ctx context.Context, hctx *HookContext, data any) error
+
+func (f OnSessionStartFunc) Run(ctx context.Context, hctx *HookContext, data any) error {
+	return f(ctx, hctx, data)
+}
+
+type OnSessionEndFunc func(ctx context.Context, hctx *HookContext, data any) error
+
+func (f OnSessionEndFunc) Run(ctx context.Context, hctx *HookContext, data any) error {
+	return f(ctx, hctx, data)
+}
+
+type OnCompactionFunc func(ctx context.Context, hctx *HookContext, data any) error
+
+func (f OnCompactionFunc) Run(ctx context.Context, hctx *HookContext, data any) error {
 	return f(ctx, hctx, data)
 }

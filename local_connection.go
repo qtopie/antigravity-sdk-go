@@ -31,18 +31,28 @@ import (
 var embeddedHarness embed.FS
 
 type LocalConnectionStrategy struct {
-	binaryPath         string
-	toolRunner         *ToolRunner
-	hookRunner         *HookRunner
-	geminiConfig       GeminiConfig
-	systemInstructions any
-	capabilities       CapabilitiesConfig
-	conversationID     string
-	saveDir            string
-	workspaces         []string
-	policies           []Policy
-	dynamicPolicies    map[string]Policy
-	configErr          error
+	binaryPath              string
+	toolRunner              *ToolRunner
+	hookRunner              *HookRunner
+	geminiConfig            GeminiConfig
+	systemInstructions      any
+	capabilities            CapabilitiesConfig
+	conversationID          string
+	sessionContinuationMode SessionContinuationMode
+	saveDir                 string
+	appDataDir              string
+	workspaces              []string
+	model                   string
+	thinkingLevel           ThinkingLevel
+	apiKey                  string
+	baseURL                 string
+	vertex                  bool
+	project                 string
+	location                string
+	env                     map[string]string
+	policies                []Policy
+	dynamicPolicies         map[string]Policy
+	configErr               error
 }
 
 func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
@@ -61,21 +71,73 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		}
 	}
 
+	workspaces := config.Workspaces
+	if len(workspaces) == 0 {
+		workspaces = []string{"."}
+	}
+	saveDir := config.SaveDir
+	if saveDir == "" {
+		saveDir = filepath.Join(os.TempDir(), "antigravity")
+	}
+	appDataDir := config.AppDataDir
+	if appDataDir == "" {
+		appDataDir = defaultAppDataDir()
+	}
+
+	var envCopy map[string]string
+	if config.Env != nil {
+		envCopy = make(map[string]string, len(config.Env))
+		for k, v := range config.Env {
+			envCopy[k] = v
+		}
+	}
+
+	vertex := config.Vertex
+	if !vertex {
+		v1 := lookupEnv(envCopy, "GOOGLE_GENAI_USE_VERTEXAI")
+		v2 := lookupEnv(envCopy, "GOOGLE_GENAI_USE_ENTERPRISE")
+		vertex = v1 == "true" || v1 == "1" || v1 == "TRUE" || v2 == "true" || v2 == "1" || v2 == "TRUE"
+	}
+
 	strategy := &LocalConnectionStrategy{
-		binaryPath:         binaryPath,
-		geminiConfig:       GeminiConfig{},
-		systemInstructions: config.SystemInstructions,
-		capabilities:       config.Capabilities,
-		workspaces:         []string{"."},
-		saveDir:            filepath.Join(os.TempDir(), "antigravity"),
+		binaryPath:              binaryPath,
+		geminiConfig:            GeminiConfig{},
+		systemInstructions:      config.SystemInstructions,
+		capabilities:            config.Capabilities,
+		conversationID:          config.ConversationID,
+		sessionContinuationMode: config.SessionContinuationMode,
+		saveDir:                 saveDir,
+		appDataDir:              appDataDir,
+		workspaces:              workspaces,
+		model:                   config.Model,
+		thinkingLevel:           config.ThinkingLevel,
+		apiKey:                  config.APIKey,
+		baseURL:                 config.BaseURL,
+		vertex:                  vertex,
+		project:                 config.Project,
+		location:                config.Location,
+		env:                     envCopy,
+	}
+
+	if config.AppDataDir != "" && !filepath.IsAbs(config.AppDataDir) {
+		strategy.configErr = fmt.Errorf("app_data_dir must be an absolute path, got %q", config.AppDataDir)
+	}
+
+	if strategy.configErr == nil && len(config.Tools) > 0 {
+		strategy.toolRunner, strategy.configErr = BuildToolRunner(config.Tools)
+	}
+	if strategy.configErr == nil && len(config.Hooks) > 0 {
+		strategy.hookRunner, strategy.configErr = BuildHookRunner(config.Hooks)
 	}
 
 	// Like the Python LocalAgentConfig, a nil policy list defaults to ConfirmRunCommand
 	// (run_command denied, everything else allowed); an explicit empty list disables policies.
-	if config.Policies == nil {
-		strategy.policies = ConfirmRunCommand(nil)
-	} else {
-		strategy.policies, strategy.configErr = FlattenPolicies(config.Policies)
+	if strategy.configErr == nil {
+		if config.Policies == nil {
+			strategy.policies = ConfirmRunCommand(nil)
+		} else {
+			strategy.policies, strategy.configErr = FlattenPolicies(config.Policies)
+		}
 	}
 	return strategy
 }
@@ -85,6 +147,13 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		return nil, fmt.Errorf("invalid agent config: %w", s.configErr)
 	}
 	cmd := exec.CommandContext(ctx, s.binaryPath)
+	if len(s.env) > 0 {
+		merged := os.Environ()
+		for k, v := range s.env {
+			merged = append(merged, k+"="+v)
+		}
+		cmd.Env = merged
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -110,6 +179,7 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 			LanguageVersion: googleproto.String(runtime.Version()),
 			Os:              googleproto.String(runtime.GOOS),
 		}.Build(),
+		Env: s.env,
 	}.Build()
 	data, _ := googleproto.Marshal(inputConfig)
 
@@ -160,11 +230,12 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 	}
 
 	hc := proto.HarnessConfig_builder{
-		Models:           buildModels(s.capabilities.ImageModel),
-		HarnessSideTools: buildHarnessSideTools(s.capabilities),
-		AppDataDir:       googleproto.String(defaultAppDataDir()),
-		CascadeId:        googleproto.String(s.conversationID),
-		Workspaces:       buildWorkspaces(s.workspaces),
+		Models:                  s.buildModels(),
+		HarnessSideTools:        buildHarnessSideTools(s.capabilities),
+		AppDataDir:              googleproto.String(s.appDataDir),
+		CascadeId:               googleproto.String(s.conversationID),
+		SessionContinuationMode: toProtoSessionContinuationMode(s.sessionContinuationMode).Enum(),
+		Workspaces:              buildWorkspaces(s.workspaces),
 	}
 	if si, ok := s.systemInstructions.(string); ok && si != "" {
 		// Like the Python SDK, a plain string is appended to the default
@@ -185,6 +256,12 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 	}
 	if len(s.policies) > 0 {
 		hc.PolicyConfig, s.dynamicPolicies = toProtoPolicyConfig(s.policies)
+	}
+	if s.toolRunner != nil {
+		hc.Tools = s.toolRunner.ProtoTools()
+	}
+	if s.hookRunner != nil {
+		hc.EnabledHooks = s.hookRunner.EnabledLifecycleHooks()
 	}
 	harnessConfig := hc.Build()
 
@@ -210,14 +287,23 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		return nil, fmt.Errorf("failed to parse initialize response: %w", err)
 	}
 
+	var hr *hookRouter
+	if s.hookRunner != nil {
+		hr = newHookRouter(s.hookRunner)
+	}
 	conn := &LocalConnection{
-		cmd:       cmd,
-		ws:        ws,
-		stderr:    stderr,
-		steps:     make(chan Step, 100),
-		endResp:   make(chan struct{}, 1),
-		cascadeID: initResp.GetInitializeConversationResponse().GetCascadeId(),
-		policies:  s.dynamicPolicies,
+		cmd:        cmd,
+		ws:         ws,
+		stderr:     stderr,
+		steps:      make(chan Step, 100),
+		endResp:    make(chan struct{}, 1),
+		cascadeID:  initResp.GetInitializeConversationResponse().GetCascadeId(),
+		policies:   s.dynamicPolicies,
+		toolRunner: s.toolRunner,
+		hookRouter: hr,
+	}
+	if s.toolRunner != nil {
+		s.toolRunner.SetContext(NewToolContext(conn))
 	}
 	conn.idle.Store(true)
 	conn.usage.setInitial(initResp.GetInitializeConversationResponse())
@@ -241,12 +327,14 @@ type LocalConnection struct {
 	mu     sync.Mutex
 	closed bool
 
-	cascadeID string
-	policies  map[string]Policy
-	usageMu   sync.RWMutex
-	usage     usageTracker
-	idle      atomic.Bool
-	endResp   chan struct{}
+	cascadeID  string
+	policies   map[string]Policy
+	toolRunner *ToolRunner
+	hookRouter *hookRouter
+	usageMu    sync.RWMutex
+	usage      usageTracker
+	idle       atomic.Bool
+	endResp    chan struct{}
 }
 
 func (c *LocalConnection) Send(ctx context.Context, prompt ContentPrimitive, options map[string]any) error {
@@ -367,19 +455,9 @@ func (c *LocalConnection) readLoop() {
 				c.idle.Store(true)
 			}
 		case proto.OutputEvent_ToolCall_case:
-			// Custom tools are not registered with the harness yet, so reply with
-			// an error instead of leaving the harness waiting forever.
-			tc := event.GetToolCall()
-			_ = c.sendEvent(proto.InputEvent_builder{ToolResponse: proto.ToolResponse_builder{
-				Id:           googleproto.String(tc.GetId()),
-				ErrorMessage: googleproto.String(fmt.Sprintf("tool %q is not available", tc.GetName())),
-			}.Build()}.Build())
+			go c.handleToolCall(event.GetToolCall())
 		case proto.OutputEvent_CallHookRequest_case:
-			// No hooks are enabled in HarnessConfig, so this is unexpected; allow.
-			_ = c.sendEvent(proto.InputEvent_builder{CallHookResponse: proto.CallHookResponse_builder{
-				RequestId:   googleproto.String(event.GetCallHookRequest().GetRequestId()),
-				EmptyResult: &proto.EmptyResult{},
-			}.Build()}.Build())
+			go c.handleCallHook(event.GetCallHookRequest())
 		case proto.OutputEvent_PolicyDecisionRequest_case:
 			// Dynamic rules may block on user handlers, so evaluate off the read loop.
 			go c.handlePolicyRequest(event.GetPolicyDecisionRequest())
@@ -397,6 +475,75 @@ func (c *LocalConnection) readLoop() {
 }
 
 var unmarshalOpts = protojson.UnmarshalOptions{DiscardUnknown: true}
+
+func (c *LocalConnection) handleToolCall(tc *proto.ToolCall) {
+	id := tc.GetId()
+	name := tc.GetName()
+	args := jsonArgs(tc.GetArgumentsJson())
+
+	if c.toolRunner == nil {
+		_ = c.sendEvent(proto.InputEvent_builder{ToolResponse: proto.ToolResponse_builder{
+			Id:           googleproto.String(id),
+			ErrorMessage: googleproto.String(fmt.Sprintf("tool %q is not available", name)),
+		}.Build()}.Build())
+		return
+	}
+
+	sdkTC := ToolCall{ID: &id, Name: name, Args: args}
+	activeStep := Step{
+		ID:           id,
+		StepIndex:    1,
+		TrajectoryID: tc.GetTrajectoryId(),
+		Type:         StepTypeToolCall,
+		Source:       StepSourceModel,
+		Target:       StepTargetEnvironment,
+		Status:       StepStatusActive,
+		ToolCalls:    []ToolCall{sdkTC},
+	}
+	c.steps <- activeStep
+
+	res, err := func() (res any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("tool %q panicked: %v", name, r)
+			}
+		}()
+		return c.toolRunner.Execute(context.Background(), name, args)
+	}()
+
+	doneStep := activeStep
+	respB := proto.ToolResponse_builder{Id: googleproto.String(id)}
+	if err != nil {
+		doneStep.Status = StepStatusError
+		doneStep.Error = err.Error()
+		respB.ErrorMessage = googleproto.String(err.Error())
+	} else {
+		doneStep.Status = StepStatusDone
+		jsonStr, jerr := toolResultToJSON(res)
+		if jerr != nil {
+			doneStep.Status = StepStatusError
+			doneStep.Error = jerr.Error()
+			respB.ErrorMessage = googleproto.String(jerr.Error())
+		} else {
+			doneStep.Content = jsonStr
+			respB.ResponseJson = googleproto.String(jsonStr)
+		}
+	}
+	c.steps <- doneStep
+	_ = c.sendEvent(proto.InputEvent_builder{ToolResponse: respB.Build()}.Build())
+}
+
+func (c *LocalConnection) handleCallHook(req *proto.CallHookRequest) {
+	if c.hookRouter == nil {
+		_ = c.sendEvent(proto.InputEvent_builder{CallHookResponse: proto.CallHookResponse_builder{
+			RequestId:   googleproto.String(req.GetRequestId()),
+			EmptyResult: &proto.EmptyResult{},
+		}.Build()}.Build())
+		return
+	}
+	resp := c.hookRouter.handle(context.Background(), req)
+	_ = c.sendEvent(proto.InputEvent_builder{CallHookResponse: resp}.Build())
+}
 
 func (c *LocalConnection) handlePolicyRequest(req *proto.PolicyDecisionRequest) {
 	args := req.GetToolArgs()
@@ -419,29 +566,85 @@ func (c *LocalConnection) handlePolicyRequest(req *proto.PolicyDecisionRequest) 
 	}.Build()}.Build())
 }
 
-func buildModels(imageModel string) []*proto.ModelConfig {
-	apiKey := os.Getenv("GEMINI_API_KEY")
-	imageModelName := DefaultImageGenerationModel
-	if imageModel != "" {
-		imageModelName = imageModel
+func lookupEnv(override map[string]string, key string) string {
+	if override != nil {
+		if v, ok := override[key]; ok {
+			return v
+		}
 	}
-	endpoint := func() *proto.GeminiAPIEndpoint {
-		return proto.GeminiAPIEndpoint_builder{
-			ApiKey:  googleproto.String(apiKey),
-			BaseUrl: googleproto.String(os.Getenv("GOOGLE_GEMINI_BASE_URL")),
+	return os.Getenv(key)
+}
+
+func toProtoSessionContinuationMode(m SessionContinuationMode) proto.HarnessConfig_SessionContinuationMode {
+	switch m {
+	case SessionContinuationModeResume:
+		return proto.HarnessConfig_RESUME
+	case SessionContinuationModeCreateOrResume:
+		return proto.HarnessConfig_CREATE_OR_RESUME
+	case SessionContinuationModeCreateOnly:
+		return proto.HarnessConfig_CREATE_ONLY
+	default:
+		return proto.HarnessConfig_SESSION_CONTINUATION_MODE_UNSPECIFIED
+	}
+}
+
+func (s *LocalConnectionStrategy) buildModels() []*proto.ModelConfig {
+	apiKey := s.apiKey
+	if apiKey == "" {
+		apiKey = lookupEnv(s.env, "GEMINI_API_KEY")
+	}
+	baseURL := s.baseURL
+	if baseURL == "" {
+		baseURL = lookupEnv(s.env, "GOOGLE_GEMINI_BASE_URL")
+	}
+	textModelName := s.model
+	if textModelName == "" {
+		textModelName = DefaultModel
+	}
+	imageModelName := s.capabilities.ImageModel
+	if imageModelName == "" {
+		imageModelName = DefaultImageGenerationModel
+	}
+
+	var opts *proto.GeminiModelOptions
+	if s.thinkingLevel != "" {
+		opts = proto.GeminiModelOptions_builder{
+			ThinkingLevel: googleproto.String(string(s.thinkingLevel)),
 		}.Build()
 	}
+
+	buildTextCfg := func(name string, mt proto.ModelType) *proto.ModelConfig {
+		b := proto.ModelConfig_builder{
+			Name:  googleproto.String(name),
+			Types: []proto.ModelType{mt},
+		}
+		if s.vertex {
+			vb := proto.VertexEndpoint_builder{
+				BaseUrl:  googleproto.String(baseURL),
+				Project:  googleproto.String(s.project),
+				Location: googleproto.String(s.location),
+				ApiKey:   googleproto.String(apiKey),
+			}
+			if mt == proto.ModelType_MODEL_TYPE_TEXT && opts != nil {
+				vb.Options = opts
+			}
+			b.VertexEndpoint = vb.Build()
+		} else {
+			gb := proto.GeminiAPIEndpoint_builder{
+				ApiKey:  googleproto.String(apiKey),
+				BaseUrl: googleproto.String(baseURL),
+			}
+			if mt == proto.ModelType_MODEL_TYPE_TEXT && opts != nil {
+				gb.Options = opts
+			}
+			b.GeminiApiEndpoint = gb.Build()
+		}
+		return b.Build()
+	}
+
 	return []*proto.ModelConfig{
-		proto.ModelConfig_builder{
-			Name:              googleproto.String(DefaultModel),
-			Types:             []proto.ModelType{proto.ModelType_MODEL_TYPE_TEXT},
-			GeminiApiEndpoint: endpoint(),
-		}.Build(),
-		proto.ModelConfig_builder{
-			Name:              googleproto.String(imageModelName),
-			Types:             []proto.ModelType{proto.ModelType_MODEL_TYPE_IMAGE},
-			GeminiApiEndpoint: endpoint(),
-		}.Build(),
+		buildTextCfg(textModelName, proto.ModelType_MODEL_TYPE_TEXT),
+		buildTextCfg(imageModelName, proto.ModelType_MODEL_TYPE_IMAGE),
 	}
 }
 

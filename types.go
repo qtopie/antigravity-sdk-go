@@ -36,6 +36,16 @@ const (
 	ThinkingLevelExtraHigh ThinkingLevel = "xhigh"
 )
 
+// SessionContinuationMode controls how the harness resumes or creates a conversation.
+type SessionContinuationMode string
+
+const (
+	SessionContinuationModeUnspecified    SessionContinuationMode = ""
+	SessionContinuationModeResume         SessionContinuationMode = "RESUME"
+	SessionContinuationModeCreateOrResume SessionContinuationMode = "CREATE_OR_RESUME"
+	SessionContinuationModeCreateOnly     SessionContinuationMode = "CREATE_ONLY"
+)
+
 type GenerationConfig struct {
 	ThinkingLevel *ThinkingLevel `json:"thinking_level,omitempty"`
 }
@@ -296,8 +306,9 @@ type Step struct {
 // Hook types
 
 type HookResult struct {
-	Allow   bool   `json:"allow"`
-	Message string `json:"message"`
+	Allow        bool           `json:"allow"`
+	Message      string         `json:"message"`
+	ModifiedArgs map[string]any `json:"modified_args,omitempty"`
 }
 
 type QuestionResponse struct {
