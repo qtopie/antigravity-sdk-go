@@ -33,6 +33,10 @@ type AgentConfig struct {
 	RetryConfig             *RetryConfig
 	BudgetConfig            *BudgetConfig
 	CompactionConfig        *CompactionConfig
+	SkillsPaths             []string
+	InlineSkills            []InlineSkill
+	Subagents               []SubagentConfig
+	RulesFilenames          []string
 	CreateStrategy          func(tools []any, hooks []any) (ConnectionStrategy, error)
 }
 
@@ -55,9 +59,10 @@ type Conversation interface {
 }
 
 type Agent struct {
-	config       *AgentConfig
-	conversation Conversation
-	started      bool
+	config        *AgentConfig
+	conversation  Conversation
+	triggerRunner *TriggerRunner
+	started       bool
 }
 
 func NewAgent(config AgentConfig) *Agent {
@@ -81,6 +86,25 @@ func (a *Agent) Start(ctx context.Context) error {
 		return err
 	}
 	a.conversation = NewConversationState(conn)
+	if len(a.config.Triggers) > 0 {
+		tr, err := BuildTriggerRunner(a.config.Triggers)
+		if err != nil {
+			_ = a.conversation.Close(ctx)
+			a.conversation = nil
+			return err
+		}
+		a.triggerRunner = tr
+		_ = tr.Start(ctx, func(msg ContentPrimitive) error {
+			if tc, ok := conn.(interface {
+				SendTriggerNotification(context.Context, string) error
+			}); ok {
+				if txt, ok := msg.(TextContent); ok {
+					return tc.SendTriggerNotification(ctx, string(txt))
+				}
+			}
+			return conn.Send(ctx, msg, nil)
+		})
+	}
 	a.started = true
 	return nil
 }
@@ -88,6 +112,10 @@ func (a *Agent) Start(ctx context.Context) error {
 func (a *Agent) Stop(ctx context.Context) error {
 	if !a.started || a.conversation == nil {
 		return nil
+	}
+	if a.triggerRunner != nil {
+		_ = a.triggerRunner.Stop(ctx)
+		a.triggerRunner = nil
 	}
 	err := a.conversation.Close(ctx)
 	a.conversation = nil

@@ -34,6 +34,8 @@ type ToolDefinition struct {
 	Func                 ToolFunc
 	ParametersJSONSchema string
 	ResponseJSONSchema   string
+	DeferLoading         bool
+	ToolOutputTruncation *ToolOutputTruncationConfig
 }
 
 type registeredTool struct {
@@ -196,6 +198,12 @@ func (r *ToolRunner) ProtoTools() []*proto.Tool {
 		}
 		if rt.def.ResponseJSONSchema != "" {
 			b.ResponseJsonSchema = googleproto.String(rt.def.ResponseJSONSchema)
+		}
+		if rt.def.DeferLoading {
+			b.DeferLoading = googleproto.Bool(true)
+		}
+		if rt.def.ToolOutputTruncation != nil {
+			b.ToolOutputTruncation = buildToolOutputTruncationProto(rt.def.ToolOutputTruncation)
 		}
 		out = append(out, b.Build())
 	}

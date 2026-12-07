@@ -42,6 +42,9 @@ type Policy struct {
 	When func(call ToolCall) bool
 	// AskUser is consulted when set (and Decision is AskUser).
 	AskUser AskUserHandler
+	// Auto enables harness-side safety evaluation for this rule (use Auto()).
+	Auto      bool
+	AutoModel string
 }
 
 // PolicyOption customises a Policy built by Allow/Deny/AskUser.
@@ -50,6 +53,16 @@ type PolicyOption func(*Policy)
 func WithName(n string) PolicyOption                   { return func(p *Policy) { p.Name = n } }
 func WithReason(r string) PolicyOption                 { return func(p *Policy) { p.Reason = r } }
 func WithWhen(f func(call ToolCall) bool) PolicyOption { return func(p *Policy) { p.When = f } }
+func WithAutoModel(m string) PolicyOption              { return func(p *Policy) { p.AutoModel = m } }
+
+// Auto enables auto-policy safety evaluation (at most one Auto rule per agent).
+func Auto(handler AskUserHandler, opts ...PolicyOption) Policy {
+	p := Policy{Tool: policyWildcard, Decision: DecisionApprove, Name: "auto", AskUser: handler, Auto: true}
+	for _, o := range opts {
+		o(&p)
+	}
+	return p
+}
 
 func newPolicy(tool string, d Decision, opts []PolicyOption) Policy {
 	if tool == "start_subagent" {
@@ -166,9 +179,15 @@ func decisionToProto(d Decision) proto.PolicyDecision {
 func toProtoPolicyConfig(policies []Policy) (*proto.PolicyConfig, map[string]Policy) {
 	dynamic := map[string]Policy{}
 	var rules []*proto.PolicyRule
+	var autoPolicy *Policy
 	hasWorkspaceOnly, hasAllowAll := false, false
 
 	for i, p := range policies {
+		if p.Auto {
+			cp := p
+			autoPolicy = &cp
+			continue
+		}
 		tool, server := parseToolTarget(p.Tool)
 		isWorkspaceOnly := p.Name == workspaceOnlyPolicyName
 		if isWorkspaceOnly {
@@ -198,10 +217,18 @@ func toProtoPolicyConfig(policies []Policy) (*proto.PolicyConfig, map[string]Pol
 	if hasAllowAll && !hasWorkspaceOnly {
 		containment = proto.PolicyConfig_WORKSPACE_CONTAINMENT_DISABLED
 	}
-	return proto.PolicyConfig_builder{
+	pb := proto.PolicyConfig_builder{
 		Rules:                rules,
 		WorkspaceContainment: containment.Enum(),
-	}.Build(), dynamic
+	}
+	if autoPolicy != nil {
+		pb.AutoConfig = proto.AutoPolicyConfig_builder{
+			Enabled: googleproto.Bool(true),
+			Model:   googleproto.String(autoPolicy.AutoModel),
+		}.Build()
+		dynamic["auto"] = *autoPolicy
+	}
+	return pb.Build(), dynamic
 }
 
 // evaluateDynamicPolicy mirrors the Python event processor: it returns the outcome and a deny reason.

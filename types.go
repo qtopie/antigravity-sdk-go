@@ -221,6 +221,58 @@ const (
 	BudgetScopeForwardLooking BudgetScope = "FORWARD_LOOKING"
 )
 
+// InlineSkill defines an in-memory skill passed directly in AgentConfig.InlineSkills.
+type InlineSkill struct {
+	Name            string            `json:"name"`
+	Description     string            `json:"description"`
+	Content         string            `json:"content"`
+	AllowedTools    []string          `json:"allowed_tools,omitempty"`
+	DependentTools  []string          `json:"dependent_tools,omitempty"`
+	DependentSkills []string          `json:"dependent_skills,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
+}
+
+// SubagentCapabilities configures builtin tools and behavior for a subagent.
+type SubagentCapabilities struct {
+	AgentBehavior    AgentBehavior     `json:"agent_behavior,omitempty"`
+	AllowedSubagents []string          `json:"allowed_subagents,omitempty"`
+	EnabledTools     []BuiltinTool     `json:"enabled_tools,omitempty"`
+	DisabledTools    []BuiltinTool     `json:"disabled_tools,omitempty"`
+	RunCommand       *RunCommandConfig `json:"run_command,omitempty"`
+}
+
+// SubagentInheritSkillsConfig inherits parent skills, optionally filtered or augmented.
+type SubagentInheritSkillsConfig struct {
+	ExtraSkillsPaths []string `json:"extra_skills_paths,omitempty"`
+	SkillNames       []string `json:"skill_names,omitempty"`
+}
+
+// SubagentNoneSkillsConfig disables all skills for a subagent.
+type SubagentNoneSkillsConfig struct{}
+
+// SubagentOverrideSkillsConfig replaces parent skills with explicit skill paths.
+type SubagentOverrideSkillsConfig struct {
+	SkillsPaths []string `json:"skills_paths,omitempty"`
+}
+
+// SubagentSkillsConfig controls how a subagent discovers skills (at most one field set).
+type SubagentSkillsConfig struct {
+	InheritConfig  *SubagentInheritSkillsConfig  `json:"inherit_config,omitempty"`
+	NoneConfig     *SubagentNoneSkillsConfig     `json:"none_config,omitempty"`
+	OverrideConfig *SubagentOverrideSkillsConfig `json:"override_config,omitempty"`
+}
+
+// SubagentConfig configures a static subagent (mapped to proto.CustomAgent).
+type SubagentConfig struct {
+	Name               string                `json:"name"`
+	Description        string                `json:"description"`
+	SystemInstructions any                   `json:"system_instructions,omitempty"`
+	Capabilities       *SubagentCapabilities `json:"capabilities,omitempty"`
+	Tools              []any                 `json:"tools,omitempty"`
+	Model              string                `json:"model,omitempty"`
+	SkillsConfig       *SubagentSkillsConfig `json:"skills_config,omitempty"`
+}
+
 // BudgetConfig sets session-level call and token limits.
 type BudgetConfig struct {
 	MaxModelCalls   *int32      `json:"max_model_calls,omitempty"`

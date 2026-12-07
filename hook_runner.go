@@ -234,3 +234,17 @@ func (r *HookRunner) DispatchStop(ctx context.Context, turnCtx *HookContext, arg
 	}
 	return StopHookResult{Decision: StopDecisionAllowStop}, nil
 }
+
+func (r *HookRunner) DispatchInteraction(ctx context.Context, turnCtx *HookContext, spec AskQuestionInteractionSpec) (QuestionHookResult, bool, error) {
+	if turnCtx == nil {
+		turnCtx = NewHookContext(r.SessionContext)
+	}
+	for _, h := range r.OnInteractionHooks {
+		res, err := h.Run(ctx, turnCtx, spec)
+		if err != nil {
+			return QuestionHookResult{}, false, err
+		}
+		return res, true, nil
+	}
+	return QuestionHookResult{}, false, nil
+}

@@ -54,9 +54,25 @@ type LocalConnectionStrategy struct {
 	retryConfig             *RetryConfig
 	budgetConfig            *BudgetConfig
 	compactionConfig        *CompactionConfig
+	skillsPaths             []string
+	inlineSkills            []InlineSkill
+	subagents               []SubagentConfig
+	rulesFilenames          []string
+	useGemmaEndpoint        bool
 	policies                []Policy
 	dynamicPolicies         map[string]Policy
 	configErr               error
+}
+
+// NewLocalOpenAIConnectionStrategy creates a strategy targeting an external OpenAI-compatible
+// local server (such as Ollama or LM Studio) via GemmaEndpoint. BaseURL is required.
+func NewLocalOpenAIConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
+	s := NewLocalConnectionStrategy(config)
+	s.useGemmaEndpoint = true
+	if s.configErr == nil && s.baseURL == "" && lookupEnv(s.env, "GOOGLE_GEMINI_BASE_URL") == "" {
+		s.configErr = fmt.Errorf("LocalOpenAIConnectionStrategy requires a non-empty BaseURL")
+	}
+	return s
 }
 
 func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
@@ -128,10 +144,20 @@ func NewLocalConnectionStrategy(config AgentConfig) *LocalConnectionStrategy {
 		retryConfig:             config.RetryConfig,
 		budgetConfig:            config.BudgetConfig,
 		compactionConfig:        config.CompactionConfig,
+		skillsPaths:             config.SkillsPaths,
+		inlineSkills:            config.InlineSkills,
+		subagents:               config.Subagents,
+		rulesFilenames:          config.RulesFilenames,
 	}
 
 	if config.AppDataDir != "" && !filepath.IsAbs(config.AppDataDir) {
 		strategy.configErr = fmt.Errorf("app_data_dir must be an absolute path, got %q", config.AppDataDir)
+	}
+	if strategy.configErr == nil && len(config.InlineSkills) > 0 && len(config.SkillsPaths) > 0 {
+		strategy.configErr = fmt.Errorf("combining InlineSkills and SkillsPaths is not supported by LocalHarness")
+	}
+	if strategy.configErr == nil {
+		strategy.configErr = validateSubagentConfig(config.Capabilities, config.Subagents)
 	}
 
 	if strategy.configErr == nil && len(config.MCPServers) > 0 {
@@ -252,19 +278,27 @@ func (s *LocalConnectionStrategy) Connect(ctx context.Context) (Connection, erro
 		CascadeId:               googleproto.String(s.conversationID),
 		SessionContinuationMode: toProtoSessionContinuationMode(s.sessionContinuationMode).Enum(),
 		Workspaces:              buildWorkspaces(s.workspaces),
+		SkillsPaths:             s.skillsPaths,
 		McpServers:              s.mcpServers,
 		AgentBehavior:           toProtoAgentBehavior(s.capabilities.AgentBehavior).Enum(),
 	}
-	if si, ok := s.systemInstructions.(string); ok && si != "" {
-		// Like the Python SDK, a plain string is appended to the default
-		// agent system instructions rather than replacing them.
-		hc.SystemInstructions = proto.SystemInstructions_builder{
-			Appended: proto.AppendedSystemInstructions_builder{
-				AppendedSections: []*proto.AppendedSystemInstructions_Section{
-					proto.AppendedSystemInstructions_Section_builder{Content: googleproto.String(si)}.Build(),
-				},
-			}.Build(),
-		}.Build()
+	if siPB := toProtoSystemInstructions(s.systemInstructions); siPB != nil {
+		hc.SystemInstructions = siPB
+	}
+	if scPB := buildSkillsConfigProto(s.inlineSkills); scPB != nil {
+		hc.SkillsConfig = scPB
+	}
+	if len(s.rulesFilenames) > 0 {
+		hc.RulesConfig = proto.RulesConfig_builder{Filenames: s.rulesFilenames}.Build()
+	}
+	if len(s.subagents) > 0 {
+		customAgents, err := buildCustomSubagentsProtos(s.subagents, s.toolRunner)
+		if err != nil {
+			_ = ws.Close()
+			_ = killProcessTree(cmd)
+			return nil, fmt.Errorf("invalid subagent config: %w", err)
+		}
+		hc.CustomSubagents = customAgents
 	}
 	if v := s.capabilities.FinishToolSchemaJSON; v != nil {
 		hc.FinishToolSchemaJson = googleproto.String(*v)
@@ -381,6 +415,13 @@ func (c *LocalConnection) Send(ctx context.Context, prompt ContentPrimitive, opt
 	}.Build())
 }
 
+// SendTriggerNotification pushes an automated trigger message to the harness.
+func (c *LocalConnection) SendTriggerNotification(ctx context.Context, content string) error {
+	return c.sendEvent(proto.InputEvent_builder{
+		AutomatedTrigger: googleproto.String(content),
+	}.Build())
+}
+
 func (c *LocalConnection) sendEvent(ev *proto.InputEvent) error {
 	data, err := protojson.Marshal(ev)
 	if err != nil {
@@ -476,7 +517,14 @@ func (c *LocalConnection) readLoop() {
 
 		switch event.WhichEvent() {
 		case proto.OutputEvent_StepUpdate_case:
-			c.steps <- mapProtoStepToSDK(event.GetStepUpdate())
+			su := event.GetStepUpdate()
+			c.steps <- mapProtoStepToSDK(su)
+			if su.HasQuestionsRequest() && su.GetState() == proto.StepUpdate_STATE_WAITING_FOR_USER {
+				go c.handleQuestionRequest(su)
+			}
+			if su.HasToolConfirmationRequest() && su.GetState() == proto.StepUpdate_STATE_WAITING_FOR_USER {
+				go c.handleToolConfirmationRequest(su)
+			}
 		case proto.OutputEvent_TrajectoryStateUpdate_case:
 			u := event.GetTrajectoryStateUpdate()
 			if u.GetParentTrajectoryId() != "" {
@@ -579,6 +627,86 @@ func (c *LocalConnection) handleCallHook(req *proto.CallHookRequest) {
 	_ = c.sendEvent(proto.InputEvent_builder{CallHookResponse: resp}.Build())
 }
 
+func (c *LocalConnection) handleQuestionRequest(su *proto.StepUpdate) {
+	qs := su.GetQuestionsRequest().GetQuestions()
+	var entries []AskQuestionEntry
+	var origIndices []int
+	for i, uq := range qs {
+		if uq.HasMultipleChoice() {
+			mc := uq.GetMultipleChoice()
+			opts := make([]AskQuestionOption, 0, len(mc.GetChoices()))
+			for j, ch := range mc.GetChoices() {
+				opts = append(opts, AskQuestionOption{ID: fmt.Sprintf("%d", j+1), Text: ch})
+			}
+			entries = append(entries, AskQuestionEntry{
+				Question:      mc.GetQuestion(),
+				Options:       opts,
+				IsMultiSelect: mc.GetIsMultiSelect(),
+			})
+			origIndices = append(origIndices, i)
+		}
+	}
+
+	answers := make([]*proto.UserQuestionAnswer, len(qs))
+	for i := range answers {
+		answers[i] = proto.UserQuestionAnswer_builder{Unanswered: googleproto.Bool(true)}.Build()
+	}
+
+	var cancelled bool
+	if c.hookRouter != nil && len(entries) > 0 {
+		res, ok, err := c.hookRouter.runner.DispatchInteraction(context.Background(), c.hookRouter.currentTurnContext(), AskQuestionInteractionSpec{Questions: entries})
+		if err == nil && ok {
+			cancelled = res.Cancelled
+			if !cancelled {
+				for k, r := range res.Responses {
+					if k >= len(origIndices) {
+						break
+					}
+					idx := origIndices[k]
+					if r.Skipped {
+						answers[idx] = proto.UserQuestionAnswer_builder{Unanswered: googleproto.Bool(true)}.Build()
+						continue
+					}
+					var choiceIdxs []int32
+					for _, oid := range r.SelectedOptionIDs {
+						var n int32
+						if _, err := fmt.Sscanf(oid, "%d", &n); err == nil && n > 0 {
+							choiceIdxs = append(choiceIdxs, n-1)
+						}
+					}
+					answers[idx] = proto.UserQuestionAnswer_builder{
+						MultipleChoiceAnswer: proto.MultipleChoiceAnswer_builder{
+							SelectedChoiceIndices: choiceIdxs,
+							FreeformResponse:      googleproto.String(r.FreeformResponse),
+						}.Build(),
+					}.Build()
+				}
+			}
+		}
+	}
+
+	qb := proto.UserQuestionsResponse_builder{
+		TrajectoryId: googleproto.String(su.GetTrajectoryId()),
+		StepIndex:    googleproto.Uint32(su.GetStepIndex()),
+	}
+	if cancelled {
+		qb.Cancelled = googleproto.Bool(true)
+	} else {
+		qb.Response = proto.UserQuestionsResponse_QuestionsResponse_builder{Answers: answers}.Build()
+	}
+	_ = c.sendEvent(proto.InputEvent_builder{QuestionResponse: qb.Build()}.Build())
+}
+
+func (c *LocalConnection) handleToolConfirmationRequest(su *proto.StepUpdate) {
+	_ = c.sendEvent(proto.InputEvent_builder{
+		ToolConfirmation: proto.ToolConfirmation_builder{
+			TrajectoryId: googleproto.String(su.GetTrajectoryId()),
+			StepIndex:    googleproto.Uint32(su.GetStepIndex()),
+			Accepted:     googleproto.Bool(true),
+		}.Build(),
+	}.Build())
+}
+
 func (c *LocalConnection) handlePolicyRequest(req *proto.PolicyDecisionRequest) {
 	args := req.GetToolArgs()
 	call := ToolCall{Name: args.GetToolName(), Args: jsonArgs(args.GetArgumentsJson())}
@@ -652,7 +780,11 @@ func (s *LocalConnectionStrategy) buildModels() []*proto.ModelConfig {
 			Name:  googleproto.String(name),
 			Types: []proto.ModelType{mt},
 		}
-		if s.vertex {
+		if s.useGemmaEndpoint {
+			b.GemmaEndpoint = proto.GemmaEndpoint_builder{
+				BaseUrl: googleproto.String(baseURL),
+			}.Build()
+		} else if s.vertex {
 			vb := proto.VertexEndpoint_builder{
 				BaseUrl:  googleproto.String(baseURL),
 				Project:  googleproto.String(s.project),
