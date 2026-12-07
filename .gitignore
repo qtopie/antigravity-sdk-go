@@ -8,7 +8,8 @@ examples/hello_world/hello_world
 
 # Build output
 /dist/
-/bin/
+/bin/*
+!/bin/README.md
 
 # Go temp files
 *.test

@@ -27,7 +27,7 @@ import (
 )
 
 //go:generate go run download.go
-//go:embed bin/localharness
+//go:embed bin
 var embeddedHarness embed.FS
 
 type LocalConnectionStrategy struct {
