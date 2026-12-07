@@ -3,7 +3,7 @@ module github.com/qtopie/antigravity-sdk-go/cmd/cosmos-star-plugin
 go 1.26.0
 
 require (
-	github.com/qtopie/antigravity-sdk-go v0.0.0
+	github.com/qtopie/antigravity-sdk-go v0.2.1
 	github.com/qtopie/cosmos-plugin-sdk v0.1.0
 	gopkg.in/yaml.v3 v3.0.1
 )
@@ -25,8 +25,3 @@ require (
 	google.golang.org/grpc v1.81.1 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
 )
-
-// Local development wiring; remove before publishing.
-replace github.com/qtopie/antigravity-sdk-go => ../..
-
-replace github.com/qtopie/cosmos-plugin-sdk => ../../../cosmos-plugin-sdk
