@@ -27,3 +27,6 @@ Thumbs.db
 
 # Upstream Python SDK clone
 /antigravity-sdk-python/
+
+# Local agent task notes
+/.agents/
