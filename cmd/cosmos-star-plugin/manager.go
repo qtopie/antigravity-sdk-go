@@ -12,6 +12,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // [SPEC-AGENTS-PLUGIN-002/004/005] Async task manager: state machine, bounded
@@ -47,15 +51,20 @@ type ManagerConfig struct {
 	MaxConcurrent    int
 	RetentionMinutes int
 	StepBuffer       int
+	DefaultModel     string
 	Secrets          []string // redacted from every error/step
 	Now              func() time.Time
 }
 
 type RunRequest struct {
-	Agent       string
-	Prompt      string
-	Workspace   string
-	TraceParent string
+	Agent          string
+	Prompt         string
+	Workspace      string
+	TraceParent    string
+	ResponseSchema string
+	MaxModelCalls  int32
+	MaxToolCalls   int32
+	MaxTotalTokens int64
 }
 
 type RunResult struct {
@@ -208,6 +217,24 @@ func (m *Manager) Run(_ context.Context, req RunRequest) (RunResult, error) {
 		return RunResult{}, err
 	}
 	spec.Workspace = ws
+	if strings.TrimSpace(req.ResponseSchema) != "" {
+		if err := validateResponseSchema(req.ResponseSchema); err != nil {
+			return RunResult{}, err
+		}
+		spec.ResponseSchema = strings.TrimSpace(req.ResponseSchema)
+	}
+	if err := validateBudgetValues(req.MaxModelCalls, req.MaxToolCalls, req.MaxTotalTokens); err != nil {
+		return RunResult{}, err
+	}
+	if req.MaxModelCalls > 0 {
+		spec.MaxModelCalls = req.MaxModelCalls
+	}
+	if req.MaxToolCalls > 0 {
+		spec.MaxToolCalls = req.MaxToolCalls
+	}
+	if req.MaxTotalTokens > 0 {
+		spec.MaxTotalTokens = req.MaxTotalTokens
+	}
 
 	t := &task{id: newTaskID(), agent: spec.Name, prompt: req.Prompt, spec: spec, traceParent: req.TraceParent, state: StatePending}
 	if spec.RequiresApproval {
@@ -233,14 +260,6 @@ func (m *Manager) startLocked(t *task) {
 	go m.execute(ctx, cancel, t)
 }
 
-type traceKey struct{}
-
-// TraceParentFrom returns the W3C traceparent attached to a task context.
-func TraceParentFrom(ctx context.Context) string {
-	s, _ := ctx.Value(traceKey{}).(string)
-	return s
-}
-
 func (m *Manager) execute(ctx context.Context, cancel context.CancelFunc, t *task) {
 	defer m.wg.Done()
 	defer cancel()
@@ -250,13 +269,28 @@ func (m *Manager) execute(ctx context.Context, cancel context.CancelFunc, t *tas
 		m.mu.Unlock()
 	}()
 
-	ctx = context.WithValue(ctx, traceKey{}, t.traceParent)
+	model := strings.TrimSpace(t.spec.Model)
+	if model == "" {
+		model = strings.TrimSpace(m.cfg.DefaultModel)
+	}
+	ctx, span := startAgentRunSpan(ctx, t.traceParent, t.id, t.agent, model)
+	defer span.End()
+
 	m.setState(t, StateRunning, "")
-	slog.InfoContext(ctx, "agent task started", "component", "agents", "task_id", t.id, "agent", t.agent, "traceparent", t.traceParent)
+	traceID, spanID := traceLogFields(ctx)
+	slog.InfoContext(ctx, "agent task started",
+		"service", pluginID,
+		"component", "agents",
+		"task_id", t.id,
+		"agent", t.agent,
+		"trace_id", traceID,
+		"span_id", spanID,
+		"traceparent", TraceParentFrom(ctx),
+	)
 
 	sess, err := m.runner.Start(ctx, t.spec, t.prompt, &guardedBridge{inner: m.bridge, allowed: toSet(t.spec.Tools)})
 	if err != nil {
-		m.finish(t, StateFailed, m.redact(err.Error()))
+		m.finish(ctx, span, t, StateFailed, err.Error())
 		return
 	}
 	defer func() { _ = sess.Close(context.Background()) }()
@@ -265,11 +299,11 @@ func (m *Manager) execute(ctx context.Context, cancel context.CancelFunc, t *tas
 	for {
 		select {
 		case <-ctx.Done():
-			m.finish(t, m.stateForContext(ctx, t), "")
+			m.finish(ctx, span, t, m.stateForContext(ctx, t), "")
 			return
 		case ev, open := <-sess.Events():
 			if !open {
-				m.finish(t, StateCompleted, "")
+				m.finish(ctx, span, t, StateCompleted, "")
 				return
 			}
 			content := m.redact(ev.Content)
@@ -282,14 +316,14 @@ func (m *Manager) execute(ctx context.Context, cancel context.CancelFunc, t *tas
 			case EventToolCall:
 				turns++
 				if turns > t.spec.MaxTurns {
-					m.finish(t, StateFailed, fmt.Sprintf("max_turns exceeded (%d)", t.spec.MaxTurns))
+					m.finish(ctx, span, t, StateFailed, fmt.Sprintf("max_turns exceeded (%d)", t.spec.MaxTurns))
 					return
 				}
 			case EventError:
-				m.finish(t, StateFailed, content)
+				m.finish(ctx, span, t, StateFailed, content)
 				return
 			case EventDone:
-				m.finish(t, StateCompleted, "")
+				m.finish(ctx, span, t, StateCompleted, "")
 				return
 			}
 		}
@@ -320,16 +354,41 @@ func (m *Manager) setState(t *task, s TaskState, errMsg string) {
 	}
 }
 
-func (m *Manager) finish(t *task, s TaskState, errMsg string) {
+func (m *Manager) finish(ctx context.Context, span trace.Span, t *task, s TaskState, errMsg string) {
+	safeErr := m.redact(errMsg)
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if t.state.terminal() {
+		m.mu.Unlock()
 		return
 	}
 	t.state = s
-	t.errMsg = errMsg
+	t.errMsg = safeErr
 	t.finishedAt = m.cfg.Now()
-	slog.Info("agent task finished", "component", "agents", "task_id", t.id, "agent", t.agent, "state", string(s))
+	m.mu.Unlock()
+
+	if span != nil {
+		span.SetAttributes(attribute.String("agent.state", string(s)))
+		if s == StateCompleted {
+			span.SetStatus(codes.Ok, "")
+		} else {
+			desc := safeErr
+			if desc == "" {
+				desc = string(s)
+			}
+			span.SetStatus(codes.Error, desc)
+		}
+	}
+
+	traceID, spanID := traceLogFields(ctx)
+	slog.InfoContext(ctx, "agent task finished",
+		"service", pluginID,
+		"component", "agents",
+		"task_id", t.id,
+		"agent", t.agent,
+		"state", string(s),
+		"trace_id", traceID,
+		"span_id", spanID,
+	)
 }
 
 func (m *Manager) appendStep(t *task, ev Event, content string) {

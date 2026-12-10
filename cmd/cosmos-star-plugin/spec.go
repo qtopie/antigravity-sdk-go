@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -38,6 +39,12 @@ type AgentSpec struct {
 	RequiresApproval bool     `yaml:"requires_approval" json:"requires_approval"`
 	MaxTurns         int      `yaml:"max_turns" json:"max_turns"`
 	TimeoutSeconds   int      `yaml:"timeout_seconds" json:"timeout_seconds"`
+	LocalOpenAI      *bool    `yaml:"local_openai" json:"local_openai,omitempty"`
+	BaseURL          string   `yaml:"base_url" json:"base_url,omitempty"`
+	ResponseSchema   string   `yaml:"response_schema" json:"response_schema,omitempty"`
+	MaxModelCalls    int32    `yaml:"max_model_calls" json:"max_model_calls,omitempty"`
+	MaxToolCalls     int32    `yaml:"max_tool_calls" json:"max_tool_calls,omitempty"`
+	MaxTotalTokens   int64    `yaml:"max_total_tokens" json:"max_total_tokens,omitempty"`
 	Instructions     string   `yaml:"-" json:"-"`
 }
 
@@ -107,7 +114,41 @@ func ParseAgentSpec(data []byte) (AgentSpec, error) {
 		}
 		spec.Workspace = filepath.Clean(spec.Workspace)
 	}
+	if err := validateResponseSchema(spec.ResponseSchema); err != nil {
+		return spec, err
+	}
+	if err := validateBudgetValues(spec.MaxModelCalls, spec.MaxToolCalls, spec.MaxTotalTokens); err != nil {
+		return spec, err
+	}
 	return spec, nil
+}
+
+func validateResponseSchema(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("invalid response_schema: must be valid JSON")
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || obj == nil {
+		return fmt.Errorf("invalid response_schema: must be a JSON object")
+	}
+	return nil
+}
+
+func validateBudgetValues(maxModelCalls, maxToolCalls int32, maxTotalTokens int64) error {
+	if maxModelCalls < 0 {
+		return fmt.Errorf("max_model_calls must be >= 0")
+	}
+	if maxToolCalls < 0 {
+		return fmt.Errorf("max_tool_calls must be >= 0")
+	}
+	if maxTotalTokens < 0 {
+		return fmt.Errorf("max_total_tokens must be >= 0")
+	}
+	return nil
 }
 
 // LoadAgents scans dir for *.md declarations. Invalid files are skipped (and

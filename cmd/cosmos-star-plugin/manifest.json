@@ -4,7 +4,23 @@
   "name": "Cosmos Agents (Antigravity SDK Experts)",
   "version": "0.1.0",
   "src": "cosmos-agents-plugin",
+  "idle_timeout_seconds": 600,
+  "intent_tags": [
+    "agents",
+    "antigravity",
+    "expert",
+    "delegate",
+    "subagent",
+    "coding"
+  ],
   "provides": [
-    { "id": "ext.cosmos.agents", "capabilities": ["lifecycle", "agent"] }
+    {
+      "id": "ext.cosmos.agents",
+      "capabilities": [
+        "lifecycle",
+        "agent",
+        "cognitor"
+      ]
+    }
   ]
 }

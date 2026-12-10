@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,7 +30,7 @@ func newProvisioned(t *testing.T, r *mockRunner, files map[string]string, mut fu
 	if mut != nil {
 		mut(&cfg)
 	}
-	if err := p.setup(cfg, &mockBridge{}, p.Dispatcher().RegisterInvoke); err != nil {
+	if err := p.setup(cfg, &mockBridge{}, nil, p.Dispatcher().RegisterInvoke); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 	t.Cleanup(func() { _ = p.Destroy(context.Background()) })
@@ -52,11 +55,12 @@ func TestPlugin_ExposesExpectedToolsAndCapabilities(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if strings.Join(names, ",") != "approve,cancel,list,reload,run,status" {
+	wantTools := "approve,cancel,cancel_turn,get_cognitor_engine,list,list_models,poll_turn,pool_stats,reload,resolve_permission,run,set_cognitor_engine,shed_idle,start_turn,status"
+	if strings.Join(names, ",") != wantTools {
 		t.Fatalf("unexpected tools: %v", names)
 	}
-	if got := strings.Join(p.Capabilities(), ","); got != "lifecycle,agent" {
-		t.Fatalf("capabilities must be lifecycle+agent (no UI in phase 1), got %s", got)
+	if got := strings.Join(p.Capabilities(), ","); got != "lifecycle,agent,cognitor" {
+		t.Fatalf("capabilities must be lifecycle,agent,cognitor, got %s", got)
 	}
 	if p.ID() != "ext.cosmos.agents" {
 		t.Fatalf("unexpected module id %s", p.ID())
@@ -124,29 +128,79 @@ func TestPlugin_ReloadPicksUpNewAgentsAndReportsSkips(t *testing.T) {
 	}
 }
 
-func TestPlugin_SetupFailsWithoutAPIKeyAndNeverLogsIt(t *testing.T) {
+func TestPlugin_SetupSucceedsWithoutAPIKeyForDelayedAuth(t *testing.T) {
 	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
 	p := newAgentsPlugin()
 	p.runnerFor = func(pluginConfig) AgentRunner { return &mockRunner{} }
-	err := p.setup(pluginConfig{AgentsDir: t.TempDir()}, &mockBridge{}, p.Dispatcher().RegisterInvoke)
-	if err == nil || !strings.Contains(err.Error(), "API key") {
-		t.Fatalf("expected missing-key error, got %v", err)
+	if err := p.setup(pluginConfig{AgentsDir: t.TempDir()}, &mockBridge{}, nil, p.Dispatcher().RegisterInvoke); err != nil {
+		t.Fatalf("expected setup to succeed without API key (delayed auth for acp/local_openai), got %v", err)
 	}
+	_ = p.Destroy(context.Background())
+}
+
+type fakeSecretLoader struct {
+	vals map[string]string
+	err  error
+}
+
+func (f *fakeSecretLoader) Load(_ context.Context, key string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	if v, ok := f.vals[key]; ok {
+		return v, nil
+	}
+	return "", errors.New("secret not found")
 }
 
 func TestResolveAPIKeyPrecedence(t *testing.T) {
 	env := map[string]string{"GEMINI_API_KEY": "from-env", "GOOGLE_API_KEY": "from-google"}
 	get := func(k string) string { return env[k] }
-	if k := (pluginConfig{GeminiAPIKey: "from-cfg"}).resolveAPIKey(get); k != "from-cfg" {
+	sec := &fakeSecretLoader{vals: map[string]string{"gemini_api_key": "from-sec-lower"}}
+
+	if k := (pluginConfig{GeminiAPIKey: "from-cfg"}).resolveAPIKey(context.Background(), sec, get); k != "from-cfg" {
 		t.Fatalf("config must win, got %s", k)
 	}
-	if k := (pluginConfig{}).resolveAPIKey(get); k != "from-env" {
-		t.Fatalf("GEMINI_API_KEY must beat GOOGLE_API_KEY, got %s", k)
+	if k := (pluginConfig{}).resolveAPIKey(context.Background(), sec, get); k != "from-sec-lower" {
+		t.Fatalf("secret store gemini_api_key must beat env, got %s", k)
+	}
+	secUpper := &fakeSecretLoader{vals: map[string]string{"GEMINI_API_KEY": "from-sec-upper"}}
+	if k := (pluginConfig{}).resolveAPIKey(context.Background(), secUpper, get); k != "from-sec-upper" {
+		t.Fatalf("secret store GEMINI_API_KEY must beat env, got %s", k)
+	}
+	secErr := &fakeSecretLoader{err: errors.New("dapr down")}
+	if k := (pluginConfig{}).resolveAPIKey(context.Background(), secErr, get); k != "from-env" {
+		t.Fatalf("GEMINI_API_KEY must follow secret failure, got %s", k)
 	}
 	delete(env, "GEMINI_API_KEY")
-	if k := (pluginConfig{}).resolveAPIKey(get); k != "from-google" {
+	if k := (pluginConfig{}).resolveAPIKey(context.Background(), nil, get); k != "from-google" {
 		t.Fatalf("GOOGLE_API_KEY fallback expected, got %s", k)
+	}
+}
+
+func TestBuildAgentConfigWithDefaults(t *testing.T) {
+	defaults := pluginConfig{
+		DefaultModel: "gemini-2.5-pro",
+		GeminiAPIKey: "cfg-secret-key",
+	}
+	cfg, err := buildAgentConfigWithDefaults(AgentSpec{Name: "a", Sandbox: SandboxReadonly}, defaults, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "gemini-2.5-pro" {
+		t.Fatalf("expected DefaultModel fallback, got %q", cfg.Model)
+	}
+	if cfg.APIKey != "cfg-secret-key" {
+		t.Fatalf("expected cfg.APIKey=%q, got %q", defaults.GeminiAPIKey, cfg.APIKey)
+	}
+
+	overrideCfg, err := buildAgentConfigWithDefaults(AgentSpec{Name: "b", Model: "gemini-2.5-flash", Sandbox: SandboxReadonly}, defaults, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overrideCfg.Model != "gemini-2.5-flash" {
+		t.Fatalf("expected spec.Model override, got %q", overrideCfg.Model)
 	}
 }
 
@@ -230,5 +284,45 @@ func TestMapChunk(t *testing.T) {
 	}
 	if ev, ok := mapChunk(antigravity.ToolCall{Name: "view_file"}); !ok || ev.Kind != EventToolCall || ev.Tool != "view_file" {
 		t.Fatalf("toolcall: %+v", ev)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestDaprSecretLoader_Load(t *testing.T) {
+	loader := &daprSecretLoader{
+		transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case "http://dapr.internal/v1.0/secrets/cosmos-secrets/gemini_api_key":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"gemini_api_key":"secret-1"}`)),
+				}, nil
+			case "http://dapr.internal/v1.0/secrets/cosmos-secrets/GEMINI_API_KEY":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"value":"secret-2"}`)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+				}, nil
+			}
+		}),
+	}
+
+	got1, err := loader.Load(context.Background(), "gemini_api_key")
+	if err != nil || got1 != "secret-1" {
+		t.Fatalf("Load gemini_api_key = (%q, %v), want secret-1", got1, err)
+	}
+	got2, err := loader.Load(context.Background(), "GEMINI_API_KEY")
+	if err != nil || got2 != "secret-2" {
+		t.Fatalf("Load GEMINI_API_KEY = (%q, %v), want secret-2", got2, err)
+	}
+	if _, err := loader.Load(context.Background(), "missing"); err == nil {
+		t.Fatal("expected error for 404 secret")
 	}
 }
